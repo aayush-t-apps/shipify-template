@@ -11,12 +11,15 @@
     "tests/unit/logger.test.ts",
     "tests/e2e/smoke.spec.ts",
     "tests/e2e/quality.spec.ts",
-    "tests/unit/support/**"
+    "tests/unit/support/**",
+    "src/worker/notify/**",
+    "tests/unit/notify.test.ts"
   ],
   "options": {
     "kv": "A KV namespace, binding KV: key-value data with quick reads. Free: 100,000 reads and 1,000 writes a day, 1 GB.",
     "d1": "A D1 database, binding DB: SQL tables from migrations/, applied before each deploy. Free: 10 databases per account (production and staging count apart), 500 MB each, 100,000 rows written a day.",
     "r2": "An R2 bucket, binding R2: files and other objects, with lifecycle rules from r2-lifecycle.json (prefix to days). Free: 10 GB, 1 million writes and 10 million reads a month; needs a card on the Cloudflare account once.",
-    "do": "Durable Objects: live state and WebSockets in your own Worker, one object per room, chat or counter, each with its own SQLite storage. Free: 100,000 requests and 13,000 GB-s a day, SQLite only. No PR previews."
+    "do": "Durable Objects: live state and WebSockets in your own Worker, one object per room, chat or counter, each with its own SQLite storage. Free: 100,000 requests and 13,000 GB-s a day, SQLite only. No PR previews.",
+    "notify": "Notifications through Shipify's notify Worker (ADR 0082): a page's own phone alerted now or at a set time (once, or on days at a local time), even locked; binding NOTIFY, /api/notify/ on the app's site, notify.js for the page, one sw.js line. A page alerts only the phone it's open on. Free, and PR previews stay."
   }
 }

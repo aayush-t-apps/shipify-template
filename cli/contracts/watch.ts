@@ -2,7 +2,8 @@
 // (ADR 0031, "The watch"). Three shapes, each read where it crosses:
 //   TaskSeen    what the watch reads from a task's status comment: the run under way, the cursor
 //   RecordSeen  what it reads from the status task's record: due times, boxes, apps, what's said
-//   Findings    what it saw change, in a door-App comment on the status task the alert run reads
+//   Findings    what it saw change, in a door-App comment on the status task the alert run reads;
+//               `backup` when the switch (SHIPIFY_BACKUP, ADR 0083) and the boxes disagree
 // Each is read leniently: a field that doesn't fit is left out, never the whole thing. Pure.
 import { z } from "zod";
 import { canonicalJson } from "./json.ts";
@@ -22,6 +23,9 @@ export const TaskSeen = z.object({
   v: z.number().int().optional().catch(undefined),
   /** The run under way, by its id: plan writes it first, apply clears it when the run ends. */
   working: z.number().int().positive().optional().catch(undefined),
+  /** The same id when that run is the watch's start once more of one that ended before it finished
+   * (task #853): if it ends early too, the task is Stopped. */
+  again: z.number().int().positive().optional().catch(undefined),
   /** The newest comment the last plan read: what came after it is still to answer. */
   cursor: z.object({ id: z.number().int().nonnegative(), at: time }).optional().catch(undefined),
   /** What its runs think with (a `use` line kept): none is Auto. */
@@ -41,6 +45,8 @@ export const TaskSeen = z.object({
     .record(z.string(), z.object({ state: z.enum(["open", "merged", "closed"]) }))
     .optional()
     .catch(undefined),
+  /** A joined split (ADR 0085): its parts run and the join waits, or the join run started. */
+  join: z.enum(["waits", "ran"]).optional().catch(undefined),
 });
 export type TaskSeen = z.infer<typeof TaskSeen>;
 
@@ -213,6 +219,25 @@ export function pickStatusIssue<T extends StatusCandidate>(list: T[]): T | undef
 
 // ---------------------------------------------------------------- findings
 
+/**
+ * The backup switch as the watch would have it (ADR 0083): `on` when every box is offline and
+ * SHIPIFY_BACKUP isn't `github`, `off` when a box is online and it is. The status task's github job
+ * reads the runners itself and acts; this only starts it.
+ */
+export const BackupFinding = z.enum(["on", "off"]);
+export type BackupFinding = z.infer<typeof BackupFinding>;
+/**
+ * The mark the status task's github job leaves in the record's `alerted` while a run it couldn't
+ * move still waits for a box: the watch asks for the job again, at most hourly, until one works.
+ */
+export const BACKUP_RETRY = "backup:move";
+/**
+ * The mark the status task's github job leaves in the record's `alerted` while GitHub refuses its
+ * write of the switch: the refusal is said once, and the door doesn't ring for the switch again
+ * (the watch asks hourly) until a write succeeds.
+ */
+export const BACKUP_REFUSED = "backup:refused";
+
 /** What the watch saw change, for the alert run. Boxes, apps and channels are changes from the record. */
 export const Findings = z.object({
   v: z.literal(1),
@@ -232,6 +257,7 @@ export const Findings = z.object({
     .array(z.object({ key: z.string().min(1).max(120), problem: Problem }))
     .max(20)
     .default([]),
+  backup: BackupFinding.optional().catch(undefined),
 });
 export type Findings = z.infer<typeof Findings>;
 
@@ -253,9 +279,20 @@ export function readFindings(body: string | null | undefined): Findings | undefi
   }
 }
 
+/** The backup finding in findings' JSON (the alert run's), when there's a good one. */
+export function backupFound(json: string | undefined): BackupFinding | undefined {
+  try {
+    const r = BackupFinding.safeParse((JSON.parse(json ?? "") as { backup?: unknown })?.backup);
+    return r.success ? r.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Nothing to say. */
 export const noFindings = (f: Findings) =>
   !Object.keys(f.boxes).length &&
   !Object.keys(f.apps).length &&
   !Object.keys(f.channels).length &&
-  !f.notes.length;
+  !f.notes.length &&
+  !f.backup;

@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 
@@ -18,6 +19,44 @@ const ghCalls: GhCall[] = [];
 
 /** Every `gh` call this process has made, in order: each step's timing line (ADR 0051 B0). */
 export const callsSoFar = (): GhCall[] => [...ghCalls];
+
+/** A time as the timing lines say it: seconds, to a tenth. */
+export const seconds = (ms: number) => `${Math.round(ms / 100) / 10} s`;
+
+/**
+ * A timing line where B0's are read (ADR 0051): the job's log, which GitHub's API reads (`gh run
+ * view --log`), and the run's summary, which people read. Only a measure: a log or a summary it
+ * can't write never hides the step's own outcome.
+ */
+export function logLine(line: string): void {
+  try {
+    process.stderr.write(`  · ${line}\n`);
+    const summary = process.env.GITHUB_STEP_SUMMARY;
+    if (summary) appendFileSync(summary, `\n${line}\n`);
+  } catch {}
+}
+
+/**
+ * A step's parts, timed one after another, each with the `gh` calls that ended in it: a stay's turn
+ * (ADR 0057) and think's start-up (ADR 0081). A call that ran alongside (the marks' writes) shows
+ * in the part it ended in.
+ */
+export function lapClock(title: string) {
+  const laps: string[] = [];
+  let at = Date.now();
+  let calls = ghCalls.length;
+  return {
+    lap(name: string) {
+      const made = ghCalls.slice(calls);
+      const named = made.map((c) => `${c.name} ${seconds(c.ms)}`).join(", ");
+      laps.push(`${name} ${seconds(Date.now() - at)}${named ? ` (${named})` : ""}`);
+      at = Date.now();
+      calls = ghCalls.length;
+    },
+    line: () => `${title}: ${laps.join(" · ")}`,
+  };
+}
+export type LapClock = ReturnType<typeof lapClock>;
 
 /** A gh call's short name, for the timing line: what it asked GitHub for (ADR 0051 B0). */
 export function ghName(args: string[]): string {

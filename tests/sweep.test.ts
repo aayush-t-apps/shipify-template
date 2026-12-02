@@ -18,6 +18,7 @@ import {
   sweep,
   sweepDue,
   sweepOnce,
+  weeklySteps,
 } from "../cli/commands/task/sweep.ts";
 import type { SweepRead, SweptIssue } from "../cli/lib/plugins/record.ts";
 import { StatusIssueState, setSwept } from "../cli/lib/status-issue.ts";
@@ -398,6 +399,46 @@ describe("once a week in all, however many boxes (ADR 0069)", () => {
     expect(await sweepOnce(week, store, steps)).toBe("ran 2");
     // Each takes the last one's start, as it was before it wrote its own.
     expect(lasts).toEqual([undefined, AT.toISOString()]);
+  });
+
+  it("the due run takes them, so they never wait for a box; a step that throws is said as failed, and the due run carries on", async () => {
+    let record = StatusIssueState.parse({ v: 2 });
+    const store = {
+      read: () => structuredClone(record),
+      update: (change: (s: StatusIssueState) => string | undefined) => {
+        const s = structuredClone(record);
+        change(s);
+        record = s;
+      },
+    };
+    const done = { said: "nothing to clear", deleted: 0, bytes: 0, unclaimed: 0 };
+    expect(await weeklySteps(AT, store, async () => done)).toEqual(done);
+    // Not due again that week: nothing taken.
+    expect(await weeklySteps(new Date(AT.getTime() + 3600_000), store, async () => done)).toBe(
+      undefined,
+    );
+    // A week on, the door refuses: said as failed, never thrown.
+    const week = new Date(AT.getTime() + 7 * 24 * 3600_000);
+    const failed = await weeklySteps(week, store, async () => {
+      throw new Error("the door answered 503");
+    });
+    expect(failed).toEqual({
+      said: "the weekly steps stopped: the door answered 503",
+      deleted: 0,
+      bytes: 0,
+      unclaimed: 0,
+      failed: "the weekly steps stopped: the door answered 503",
+    });
+    // The record can't be read: the same, and nothing taken.
+    const unread = {
+      read: () => {
+        throw new Error("GitHub answered 502");
+      },
+      update: store.update,
+    };
+    expect((await weeklySteps(week, unread, async () => done))?.failed).toBe(
+      "the weekly steps stopped: GitHub answered 502",
+    );
   });
 
   it("the record keeps the last one's files and how many failed in a row; the second in a row alerts you, once, with the fix", () => {

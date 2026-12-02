@@ -72,8 +72,12 @@ You MUST complete each phase before proceeding to the next.
    - New dependencies, config changes
    - Environmental differences
    - A self-hosted run that "lost communication" may be the box, not the code: check its uptime and reset cause (on a Pi, the bootloader `rsts` value) first
+   - No admin rights on the box: read the world-readable traces before you say a cause can't be seen. The journal's file names and times (a `.journal~` file marks an unclean stop), smartd's state in `/var/lib/smartmontools`, the network files networkd really uses in `/run/systemd/network`, and on a Pi the reset reason and live bootloader config under `/proc/device-tree` and `/sys/bus/nvmem`
+   - A check fails on a test the change didn't touch: run that test on `main`'s code in the same place first. A test can pass on GitHub's machines and fail on a box (git's guessed identity for a commit, a replaced `process.env` that doesn't reach a child process)
    - A tool's key "looks wrong": check the value the tool's process received before you blame the setting. A placeholder like `${NAME}` means the key never reached it
    - A page shows only a generic error: open it in a headless browser and read the console before you guess
+   - A page opens but every API call fails: check whether a service worker serves the page from its cache. Then the page proves nothing about the server, and the fault can sit in front of it
+   - A site behind a client-certificate check works in a phone app but fails in desktop browsers: test with HTTP/3 (QUIC) off first. A browser's HTTP/3 code may send no client certificate, so a firewall rule blocks a connection that opened fine
    - An empty list on a page: watch the network calls. A GET that carries a body, or a call that never leaves, shows up there
    - A screenshot differs from the code: check that the client runs the current code (a cached build) before you change the code
    - A failure only in CI: compare the runner's image with yours, and reproduce it in a container of that image
@@ -198,6 +202,7 @@ You MUST complete each phase before proceeding to the next.
    - ONE change at a time
    - No "while I'm here" improvements
    - No bundled refactoring
+   - One host needs a setting changed: look for a rule that covers only that host first. Offer a zone-wide or account-wide switch only as the fallback, and say what it changes for the rest
 
 3. **Verify Fix**
    - Test passes now?

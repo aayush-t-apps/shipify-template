@@ -76,11 +76,17 @@ import { fingerprint, listCode } from "./keys.ts";
 import {
   carriesText,
   carryOn,
+  closedWith,
   firstLine,
   flowLines,
   firstPart,
   goParts,
   isPart,
+  JOINED_LINE,
+  joinBreaks,
+  joinedParent,
+  joinedPart,
+  joinOf,
   openParts,
   openTitled,
   partClosed,
@@ -420,9 +426,13 @@ const upTo = (s: Snapshot, fresh: Said[]) => Math.max(s.state.seen, ...fresh.map
  * closes it then, ADR 0040), since its close starts the parts that wait for it (ADR 0069).
  */
 const quietDay = (s: Snapshot) =>
-  s.issue.labels.includes(SUB_TASK_LABEL)
-    ? new Date(Date.parse(s.now) + 24 * 3600_000).toISOString()
-    : undefined;
+  // A joined part (ADR 0085) waits no day: its join waits for it, so the due run's next look
+  // closes it (one answered after your yes to its list).
+  joinedPart(s)
+    ? s.now
+    : s.issue.labels.includes(SUB_TASK_LABEL)
+      ? new Date(Date.parse(s.now) + 24 * 3600_000).toISOString()
+      : undefined;
 /** The state labels a closed task drops. */
 const GONE: string[] = [...STATE_LABELS];
 /** What `close` does to the task's status, wherever it's closed: done, read, its repeat paused while it's closed. */
@@ -431,10 +441,10 @@ const GONE: string[] = [...STATE_LABELS];
  * replaces it whole, and its `drop_list` drops it. None when nothing waits.
  */
 function takeList(st: TaskState) {
-  const { calls, notes, split, clean, workflow, first, atOnce, list } = st.pending;
+  const { calls, notes, split, join, clean, workflow, first, atOnce, list } = st.pending;
   dropList(st);
   return calls || notes || split || clean || workflow || first || atOnce
-    ? { calls, notes, split, clean, workflow, first, atOnce, list }
+    ? { calls, notes, split, join, clean, workflow, first, atOnce, list }
     : undefined;
 }
 
@@ -443,6 +453,7 @@ function dropList(st: TaskState) {
   st.pending.calls = undefined;
   st.pending.notes = undefined;
   st.pending.split = undefined;
+  st.pending.join = undefined;
   st.pending.clean = undefined;
   st.pending.workflow = undefined;
   st.pending.first = undefined;
@@ -452,9 +463,10 @@ function dropList(st: TaskState) {
 
 /**
  * A list's held kinds (ADR 0075), as its code names them: a workflow change by its patch's hash;
- * an operation from a chat by its project (ADR 0049).
+ * an operation from a chat by its project (ADR 0049); a split's join (ADR 0085).
  */
 const heldKinds = (p: TaskState["pending"], project?: string): unknown[] => [
+  ...(p.split && p.join ? [{ join: true }] : []),
   ...(p.workflow ? [{ workflow: p.workflow.sha256, branch: p.workflow.branch }] : []),
   ...(p.first ? [{ first: p.first }] : []),
   ...(p.atOnce ? [{ operate: p.atOnce, project }] : []),
@@ -506,8 +518,9 @@ export function waitingList(st: TaskState, timeZone: string): { waiting?: Prompt
 }
 type PromptWaiting = { lines: string; code: string; at?: string };
 
-/** What else a list holds besides calls, notes and a split (ADR 0075): its lines. */
+/** What else a list holds besides calls, notes and a split's parts (ADR 0075, 0085): its lines. */
 const heldListLines = (st: TaskState) => [
+  ...(st.pending.split && st.pending.join ? [JOINED_LINE] : []),
   ...(st.pending.workflow ? heldLines(st.pending.workflow, openPr(st)) : []),
   ...(st.pending.first ? [firstLine(st.pending.first)] : []),
 ];
@@ -608,7 +621,7 @@ function signIn(
 /** `close`, and what it writes: an errand's label off, when it drops one; a project's chats. */
 function closeWord(s: Snapshot, st: TaskState, fresh: Said[]): Write[] {
   st.seen = upTo(s, fresh);
-  st.working = undefined;
+  st.working = st.again = undefined;
   const off = closeRepeat(st);
   dropOnClose(st, s.now);
   st.closes = undefined;
@@ -748,6 +761,7 @@ export function plan(s: Snapshot, ctx: Context): Plan {
   const st: TaskState = {
     ...p.state,
     working: undefined,
+    again: undefined,
     seen: Math.max(p.state.seen, ...p.think.fresh),
     bodyHash: s.bodyHash,
   };
@@ -797,10 +811,10 @@ function planned(s: Snapshot, ctx: Context): Plan {
 
   const edited = !first && s.bodyHash !== s.state.bodyHash;
 
-  // A closed task: a close is handled once; a message well after it carries the task on.
+  // A closed task: a close is handled once; a message after it carries the task on.
   if (s.issue.state === "closed") {
     const closed = Date.parse(s.issue.closedAt ?? "") || 0;
-    const later = fresh.filter((c) => Date.parse(c.at) > closed + AFTER_CLOSE_MS);
+    const later = fresh.filter((c) => Date.parse(c.at) > closed && !withClose(c, closed));
     // A merged task's deploy still says how it went, on the closed task.
     if (s.trigger.kind === "dispatch" && !later.length) {
       const due = dispatched(s, st, ctx, writes);
@@ -811,7 +825,7 @@ function planned(s: Snapshot, ctx: Context): Plan {
     // `close` from a chat starts no run, and a merge's own run may have been replaced by this one
     // (one waits per task). Your later words then carry the task on.
     if (st.phase !== "done" && st.phase !== "dropped") {
-      const asClosed = fresh.filter((c) => Math.abs(Date.parse(c.at) - closed) <= AFTER_CLOSE_MS);
+      const asClosed = fresh.filter((c) => withClose(c, closed));
       if (wordOf(asClosed.at(-1)?.text ?? "") === "close") {
         writes.push(...closeWord(s, st, asClosed), { w: "coming-up" });
       } else if (ctx.merged || ctx.mergedPr) {
@@ -837,7 +851,7 @@ function planned(s: Snapshot, ctx: Context): Plan {
     writes.push({ w: "reopen" }, ...projectPages(s, "open"));
     // Its new words: yours since, and any from before the close no run read (a merge came first),
     // as runPlan's 👀 says; not those said as it closed.
-    fresh = fresh.filter((c) => Math.abs(Date.parse(c.at) - closed) > AFTER_CLOSE_MS);
+    fresh = fresh.filter((c) => !withClose(c, closed));
   }
 
   st.bodyHash = s.bodyHash;
@@ -1127,15 +1141,20 @@ function planned(s: Snapshot, ctx: Context): Plan {
   if (words.length && !plain.length && words.every((w) => w === "stop")) {
     st.seen = upTo(s, fresh);
     const more = st.repeat ? " To end the repeat, say `stop repeating`." : "";
+    // A joined split whose join hasn't started (ADR 0085): your `stop` holds it until your `go`.
+    const holds = st.join === "waits" && s.issue.labels.includes(STARTED_LABEL);
     return box(
       st,
       "stop with no run going",
       ...byButton(s, st, Boolean(fresh.at(-1)?.from?.button), [
         ...writes,
+        ...(holds ? [{ w: "labels", remove: [STARTED_LABEL] } satisfies Write] : []),
         reply(
           "answer",
           "Done",
-          `Nothing was working by then, so there was nothing to stop.${more}`,
+          holds
+            ? "The join won't start by itself now: say `go` to join the parts."
+            : `Nothing was working by then, so there was nothing to stop.${more}`,
           `stop-${fresh.at(-1)?.id ?? 0}`,
         ),
       ]),
@@ -1237,13 +1256,74 @@ function planned(s: Snapshot, ctx: Context): Plan {
   const carry = !fresh.length && !edited ? carryOn(s, st) : undefined;
   if (carry) st.waits = carry.left.length ? carry.left : undefined;
   const carrying = Boolean(carry?.carry);
+  // A joined split (ADR 0085), every part closed, as this run reads them: the last part's close
+  // started it. The join runs once (a second close's start finds it started), with your words since
+  // in it, or on your `go` once you'd said `stop`; with every part dropped, the task closes with
+  // them, as a split's does.
+  const join = joinOf(s, st);
+  const goes = words.length > 0 && !plain.length && words.every((w) => w === "go");
+  const joining = join === "join" || (join === "waits" && goes);
+  if (joining) st.join = "ran";
+  else if (join === "closes" && !fresh.length) {
+    st.phase = "done";
+    return box(
+      st,
+      "a joined split's parts all dropped",
+      ...writes,
+      reply("answer", "Done", closedWith(s.family?.parts ?? []), "parts-closed"),
+      { w: "labels", remove: [STARTED_LABEL] },
+      { w: "close", reason: "completed" },
+    );
+  } else if (st.join === "waits" && s.familyUnread && (goes || !fresh.length)) {
+    // Its parts couldn't be read: said, never a silent wait. Your `go` reads them again.
+    st.phase = "needs-you";
+    return answered(
+      "a joined split's parts unread",
+      reply(
+        "needs-you",
+        "Needs you",
+        "Its parts couldn't be read just now, so the join didn't start. Say `go` to try again.",
+        `join-unread-${fresh.at(-1)?.id ?? 0}`,
+      ),
+    );
+  } else if (join === "waits" && !fresh.length) {
+    st.phase = "needs-you";
+    return box(
+      st,
+      "a joined split's join waits for `go`",
+      ...writes,
+      reply(
+        "needs-you",
+        "Needs you",
+        "Every part is closed. You said `stop`, so the join waits: say `go` to join them.",
+        "join-waits",
+      ),
+    );
+  }
 
-  // Nothing new: a second job for one event, or a run asked for with nothing to do. A run that
-  // ended before it finished waits for your `continue` (ADR 0040), never for the watch (ADR 0042).
-  if (!first && !fresh.length && !edited && !starting && !carrying) {
+  // A run that ended before it finished (a power cut, a box or slot restart): the watch's comment
+  // starts this one once more (task #853), and it carries on as your `continue` would. Only when
+  // it's the newest of your words and the watch's, the status still names the run that ended, and
+  // that run wasn't such a start itself: one that ends early too waits for your `continue`.
+  const restarting =
+    s.trigger.kind === "comment" &&
+    st.working !== undefined &&
+    st.working !== Number(s.run.id) &&
+    st.again !== st.working &&
+    s.said.findLast((c) => asking(c) || c.again)?.again === true;
+
+  // Nothing new: a second job for one event, or a run asked for with nothing to do.
+  if (!first && !fresh.length && !edited && !starting && !carrying && !restarting && !joining) {
     return writes.length
       ? box(st, "its recipe kept in step", ...writes)
       : nothing("nothing new", st);
+  }
+  // A repeat's own job that ended early runs again as it was (a check its script, a recipe its body
+  // from main), as `again` would.
+  if (restarting && !fresh.length && !edited && st.repeat && st.repeat.kind !== "reminder") {
+    st.failed = undefined;
+    const job = runRepeat(s, st, ctx, writes, `restart-${st.working}`);
+    return job.do === "think" ? { ...job, state: withWriting(job.state, s, true) } : job;
   }
 
   // `remember: …`, `forget: …` or `personality: …` as a task: the box writes the note, takes it off
@@ -1340,31 +1420,35 @@ function planned(s: Snapshot, ctx: Context): Plan {
   }
 
   // The agent thinks: on a project's checkout (work), or reading every project (talk).
-  const why: ThinkWhy =
-    starting || goHere
+  const why: ThinkWhy = restarting
+    ? "restart"
+    : starting || goHere
       ? "sub-task"
-      : carrying
-        ? "carry-on"
-        : words.includes("start over")
-          ? "start-over"
-          : words.includes("go")
-            ? "go"
-            : words.includes("continue")
-              ? "continue"
-              : first
-                ? "new"
-                : edited && !fresh.length
-                  ? "edited"
-                  : "comment";
-  if (words.includes("go") && !goHere && !docMerged(st))
+      : joining
+        ? "join"
+        : carrying
+          ? "carry-on"
+          : words.includes("start over")
+            ? "start-over"
+            : words.includes("go")
+              ? "go"
+              : words.includes("continue")
+                ? "continue"
+                : first
+                  ? "new"
+                  : edited && !fresh.length
+                    ? "edited"
+                    : "comment";
+  if (words.includes("go") && !goHere && !joining && !docMerged(st))
     return answered(
       "go before the doc merged",
       reply("answer", "Done", "Merge the change doc's PR first; then say `go`.", "go-early"),
     );
-  if (why === "continue" || why === "carry-on") {
+  if (why === "continue" || why === "carry-on" || why === "restart") {
     st.failed = undefined;
-    // You checked what an earlier run left unfinished: it may run again.
-    if (st.journal) st.journal = st.journal.filter((j) => j.done);
+    // You checked what an earlier run left unfinished: it may run again. Never on the watch's start
+    // once more, which no one checked: what's unfinished is reported, never repeated.
+    if (st.journal && why !== "restart") st.journal = st.journal.filter((j) => j.done);
   }
   // Start over: a new branch from main; the open PRs are closed by the github job after this run.
   if (why === "start-over") {
@@ -1387,6 +1471,11 @@ function planned(s: Snapshot, ctx: Context): Plan {
     think.notes.push(
       "The owner wrote on this part before it started, and no agent has read those words: they are in the conversation, and are for this run too.",
     );
+  // The join (ADR 0085): its prompt's `## Parts to join` holds what each part gave.
+  if (joining)
+    think.notes.push(
+      "Every part of this task's joined split has closed, so the box started this run: it's the join. Make one result from the parts, as `## Parts to join` says, and say so in your reply.",
+    );
   // A merged plan whose build never started: the run that started it is one dispatch, which a
   // newer run of the task can replace (one waits per task, ADR 0040). This run starts it, once.
   if (st.plan && ctx.planMerged(st.plan) && st.built !== st.plan && st.prepared !== st.plan) {
@@ -1399,17 +1488,21 @@ function planned(s: Snapshot, ctx: Context): Plan {
   return {
     do: "think",
     think,
-    state: withWriting(st, s),
+    state: withWriting(st, s, restarting),
     why: `think (${think.profile})`,
     ...(writes.length ? { writes } : {}),
   };
 }
 
-/** The status's `working` line, written first by the plan step: the watch reads it. */
-const withWriting = (st: TaskState, s: Snapshot): TaskState => ({
-  ...st,
-  working: Number(s.run.id) > 0 ? Number(s.run.id) : undefined,
-});
+/**
+ * The status's `working` line, written first by the plan step: the watch reads it. A start once
+ * more of a run that ended before it finished (task #853) is `again` too: never started again.
+ */
+const withWriting = (st: TaskState, s: Snapshot, restart = false): TaskState => {
+  const { again: _, ...rest } = st;
+  const working = Number(s.run.id) > 0 ? Number(s.run.id) : undefined;
+  return { ...rest, working, ...(restart && working ? { again: working } : {}) };
+};
 
 /** The watch's cursor (contracts/watch.ts): the newest comment read, and when it was written. */
 export const cursorOf = (s: Snapshot, st: TaskState): TaskState["cursor"] => ({
@@ -1694,6 +1787,11 @@ function thinkFor(s: Snapshot, st: TaskState, why: ThinkWhy, fresh: Said[]): Thi
     project = undefined;
   } else if (n) project = n.project;
   const refused = n && "refused" in n ? n.refused : undefined;
+  // A joined part whose family couldn't be read (ADR 0085): its first line says how it ends.
+  if (joinedPart(s) && !s.family)
+    notes.push(
+      `This task is a part of #${joinedParent(s)}'s joined split (ADR 0085): change only the files its brief names, commit, and ask for a \`pr\` as usual (the box pushes your branch for the join, with no PR); a brief that says "answer only" ends \`done\` with your answer.`,
+    );
   const work =
     Boolean(project) && (p.kind === "app" || p.kind === "new" || st.project !== undefined);
   return withReads(s, {
@@ -1705,6 +1803,8 @@ function thinkFor(s: Snapshot, st: TaskState, why: ThinkWhy, fresh: Said[]): Thi
     fresh: fresh.map((c) => c.id),
     web: true,
     ...(refused ? { refused } : {}),
+    // A joined part's branch goes to the join (ADR 0085): no PR, so no full checks.
+    ...(joinedPart(s) ? { joined: true as const } : {}),
   });
 }
 
@@ -1801,7 +1901,7 @@ function deployTold(
 function closedPlan(s: Snapshot, st: TaskState, ctx: Context): Plan {
   const handled = st.phase === "done" || st.phase === "dropped";
   const p = closing(s, st, ctx);
-  if (handled || !isPart(s)) return p;
+  if (handled || (!isPart(s) && !joinedPart(s))) return p;
   const more = partClosed(s, {
     reason: droppedBy(s.issue.stateReason) ? "not_planned" : "completed",
     ...(ctx.mergedPr ? { pr: ctx.mergedPr.url } : {}),
@@ -1813,9 +1913,18 @@ function closedPlan(s: Snapshot, st: TaskState, ctx: Context): Plan {
   return p;
 }
 
+/**
+ * Said as the task closed: your words on GitHub within a minute of the close (its "Close with
+ * comment"), or a chat's `close`. A chat has no "Close with comment", so its other words are new,
+ * even seconds after a close Shipify made itself, as its sub-tasks closed (task #851).
+ */
+const withClose = (c: Said, closed: number) =>
+  Math.abs(Date.parse(c.at) - closed) <= AFTER_CLOSE_MS &&
+  (c.channel === "github" || wordOf(c.text) === "close");
+
 function closing(s: Snapshot, st: TaskState, ctx: Context): Plan {
   const notPlanned = droppedBy(s.issue.stateReason);
-  st.working = undefined;
+  st.working = st.again = undefined;
   dropOnClose(st, s.now);
   st.pending.work = undefined;
   // A close already handled leaves an errand as it was: one a merge kept waits on (ADR 0054).
@@ -1882,7 +1991,7 @@ function closing(s: Snapshot, st: TaskState, ctx: Context): Plan {
   // left unseen; words written now carry the task on with them (plan).
   const closed = Date.parse(s.issue.closedAt ?? "") || 0;
   const unread = freshOf(s).filter(
-    (c) => Date.parse(c.at) < closed - AFTER_CLOSE_MS && !acknowledgement(c.text),
+    (c) => Date.parse(c.at) < closed && !withClose(c, closed) && !acknowledgement(c.text),
   );
   const told = unread.length
     ? `\n\n${unread.length === 1 ? "A message of yours" : `${unread.length} of your messages`} came in before the merge, and no run read ${unread.length === 1 ? "it" : "them"}. Write here again and the task carries on with ${unread.length === 1 ? "it" : "them"}.`
@@ -2414,8 +2523,10 @@ function yesOrNo(s: Snapshot, st: TaskState, said: Said[], ctx: Context, writes:
   if (separate) out.push({ w: "separate", ...separatePart(s, separate, st.use) });
   else if (first) out.push({ w: "first", ...firstPart(s, first, st.use) });
   // A split's parts (ADR 0066), opened with the words you approved, and the ready ones started
-  // (ADR 0080). The task then waits for its parts, never closed for quiet.
+  // (ADR 0080). The task then waits for its parts, never closed for quiet. A joined split's (ADR
+  // 0085) all start, and the task waits for the last one's close to join them.
   const split = st.pending.split;
+  const join = Boolean(split && st.pending.join);
   dropList(st);
   if (first && !separate) {
     st.phase = "needs-you";
@@ -2424,7 +2535,7 @@ function yesOrNo(s: Snapshot, st: TaskState, said: Said[], ctx: Context, writes:
     return box(st, "yes to a task first", ...out);
   }
   if (split) {
-    const parts = partsOf(s, split, st.use);
+    const parts = partsOf(s, split, st.use, join);
     if ("wrong" in parts)
       return told(
         "a split that no longer fits",
@@ -2435,7 +2546,13 @@ function yesOrNo(s: Snapshot, st: TaskState, said: Said[], ctx: Context, writes:
           `yes-split-${last.id}`,
         ),
       );
-    out.push({ w: "split", parts: parts.parts, start: readyNew(s, parts.parts) });
+    out.push({
+      w: "split",
+      parts: parts.parts,
+      start: readyNew(s, parts.parts),
+      ...(join ? { join: true as const } : {}),
+    });
+    if (join) st.join = "waits";
     st.phase = "answered";
     st.closes = undefined;
     out.push(reply("answer", "Done", "", `yes-${last.id}`));
@@ -2922,7 +3039,7 @@ function decideAfter(
 ): Decided {
   const st = clone(st0);
   const fresh = s.said.filter((c) => think.fresh.includes(c.id));
-  st.working = undefined;
+  st.working = st.again = undefined;
   // Its handoff for the next run, however this one ended (ADR 0041); none leaves the last one.
   if (meta.handoff) st.notes = meta.handoff;
   // Read too: what you wrote while it worked that it took in, and your `stop`.
@@ -3057,12 +3174,20 @@ function decideAfter(
   // A split (ADR 0066): its parts listed for your yes, and alone, so the list is only what opens:
   // a change, a PR or calls in the same answer aren't made (a PR's commits are kept on the task's
   // branch), and the reply says so. A part splits no further, and a task whose PR would close it
-  // before its parts isn't split.
+  // before its parts isn't split. A joined one (ADR 0085) keeps its rules too.
   const alone =
     Boolean(r.split) &&
-    splitFits(s, st, think, r.split ?? [], left, (t) => {
-      text += `\n\n${t}`;
-    });
+    splitFits(
+      s,
+      st,
+      think,
+      r.split ?? [],
+      left,
+      (t) => {
+        text += `\n\n${t}`;
+      },
+      Boolean(r.join),
+    );
   if (alone && (r.work || r.pr || r.calls?.length))
     text += `\n\nA split comes alone, so what else this answer asked for wasn't made${r.pr ? " (its commits are kept on the task's branch)" : ""}: ask for it again once the parts are open.`;
   // The list that waits for your yes (ADR 0080): kept, unless this run lists a new one, which
@@ -3178,7 +3303,30 @@ function decideAfter(
     left.push("a PR (only a run on a project's checkout opens one)");
   else if (pr?.kind === "publish" && (think.ownRules || think.project !== st0.built))
     left.push("a publish (only a merged plan's new project publishes)");
-  else if (pr && r.state !== "failed") {
+  else if (pr && r.state !== "failed" && joinedPart(s)) {
+    // A joined part's branch, for the join on its parent (ADR 0085): pushed with no PR, so no full
+    // checks. Its workflow change is held out of the push, as any run's, and isn't listed: the
+    // join makes it again. A question's push says nothing, as any question's.
+    const repo = think.project as string;
+    const branch = st.branch ?? branchName(s.n, s.issue.title);
+    st.branch = branch;
+    st.project = repo;
+    st.ownRules = think.ownRules;
+    if (meta.commits && !onlyHeld) {
+      writes.push({
+        w: "push",
+        repo,
+        branch,
+        open: false,
+        ...(r.question ? { quiet: true as const } : { join: joinedParent(s) as number }),
+        ...(think.base ? { base: think.base } : {}),
+      });
+      needs.repo = repo;
+      if (meta.touchesWorkflows) needs.workflows = true;
+    }
+    if (held)
+      text += `\n\nThe workflow change (${held.files.map((f) => `\`${f}\``).join(", ")}) is held out of this part's push, and not listed: the join makes it again, and lists it for your yes.`;
+  } else if (pr && r.state !== "failed") {
     const repo = think.project as string;
     const branch = st.branch ?? branchName(s.n, s.issue.title);
     st.branch = branch;
@@ -3188,7 +3336,17 @@ function decideAfter(
     // (ADR 0075) leaves its PR as asked.
     const parent = pr.kind === "closes" && splitParts(s).length > 0;
     if (parent) text += "\n\nIts PR is `part-of`: this task closes with its sub-tasks.";
-    const kind = parent ? "part-of" : pr.kind;
+    // Only a big change has a doc PR before its build: a tweak's or a feature's PR asked as
+    // `part-of` (its change doc in it) is the change itself, so it closes the task, and its merge
+    // starts no build that has nothing to build (task #851).
+    const built =
+      pr.kind === "part-of" &&
+      (pr.lane === "tweak" || pr.lane === "feature") &&
+      !splitParts(s).length &&
+      !st.plan &&
+      !isPart(s) &&
+      !repeats(st);
+    const kind = parent ? "part-of" : built ? "closes" : pr.kind;
     // A big change's doc (ADR 0080): its PR closes the task, and its merge starts the build. Not a
     // new project's plan (its merge builds it already), a split's, nor a part's (its close would
     // start the parts that wait for it): those stay `Part of`, and `go` builds. Nor a repeat's (a
@@ -3344,6 +3502,7 @@ function decideAfter(
 
   if (alone) {
     st.pending.split = r.split;
+    if (r.join) st.pending.join = true;
     listed = true;
   }
   if (first) {
@@ -3426,21 +3585,45 @@ ${callList(ctx.tools, pend.calls?.calls, pend.notes, pend.split, more)}`;
     }
   }
 
+  // A joined part (ADR 0085) closes as it finishes: with its branch pushed for the join (its close
+  // and the join's start only once that push went through), or with its answer. One that asks you,
+  // fails or keeps a list for your yes stays open, and the join waits for it.
+  const ends =
+    joinedPart(s) &&
+    r.state !== "failed" &&
+    !r.question &&
+    !listWaits(st.pending) &&
+    (Boolean(pr) || r.state === "done");
+  const pushes = ends && writes.some((w) => w.w === "push");
+  // With no push now: the branch an earlier run kept (a question's, a failure's), or nothing.
+  const joinTo = joinedParent(s);
+  if (ends && !pushes)
+    text += !pr
+      ? `\n\nThis part is closed: its answer goes to the join on #${joinTo}.`
+      : st0.branch
+        ? `\n\nIts branch \`${st0.branch}\`, as an earlier run kept it, is ready for the join on #${joinTo}.`
+        : onlyHeld
+          ? "\n\nIts only change is that workflow file, so it gives the join no branch. It's closed."
+          : "\n\nThis part made no commits, so it gives the join no branch. It's closed.";
+
   // The reply: what needs you (a question, a list, a PR to merge, one this run opened or one still
   // open from before), a failure, or an answer. A task waiting on a PR is never closed for quiet.
-  const waiting = Boolean(
-    r.question ||
-      st.pending.calls ||
-      st.pending.notes ||
-      st.pending.split ||
-      st.pending.workflow ||
-      st.pending.first ||
-      pr ||
-      openPr(st),
-  );
+  const waiting =
+    !ends &&
+    Boolean(
+      r.question ||
+        st.pending.calls ||
+        st.pending.notes ||
+        st.pending.split ||
+        st.pending.workflow ||
+        st.pending.first ||
+        pr ||
+        openPr(st),
+    );
   st.failed = undefined;
   st.seen = cursor;
   if (r.state === "failed") failedWith(st, s, r.text);
+  else if (ends) st.phase = "done";
   else
     st.phase =
       waiting || r.state === "needs-you" ? "needs-you" : st.repeat ? "repeating" : "answered";
@@ -3502,6 +3685,17 @@ ${callList(ctx.tools, pend.calls?.calls, pend.notes, pend.split, more)}`;
         },
       ),
     );
+  // A joined part's close, then its close step (ADR 0066), after its reply: the box's own close
+  // starts no close run. With its branch, both only once that push went through.
+  if (ends) {
+    const after = pushes ? { afterPush: true as const } : {};
+    writes.push(
+      { w: "close", reason: "completed", ...after },
+      ...partClosed(s, { reason: "completed" }).map((w) =>
+        w.w === "start" || w.w === "tell" ? { ...w, ...after } : w,
+      ),
+    );
+  }
   return { state: st, needs, writes };
 }
 
@@ -3686,11 +3880,14 @@ function splitFits(
   split: SplitEntry[],
   left: string[],
   say: (text: string) => void,
+  /** A joined split (ADR 0085): its own rules too. */
+  join = false,
 ): boolean {
   const pr = (st.prs ?? []).find(
     (u) => st.prInfo?.[u]?.state === "open" && (st.prInfo?.[u]?.kind ?? "code") === "code",
   );
   const parts = partsOf(s, split);
+  const broken = join ? joinBreaks(s, split, think.project) : undefined;
   if (think.profile === "read")
     left.push("a split (a run that reads a repo outside your account opens no task)");
   else if (isPart(s)) say("A sub-task can't split. Say it as a task of its own.");
@@ -3704,6 +3901,7 @@ function splitFits(
       `The split isn't listed: this task's PR (${pr}) would close it before its parts. Merge or close that PR first, then ask again.`,
     );
   else if ("wrong" in parts) left.push(`a split (${parts.wrong})`);
+  else if (broken) say(`The joined split isn't listed: ${broken}.`);
   else return true;
   return false;
 }

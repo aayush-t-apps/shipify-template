@@ -22,8 +22,9 @@
 //   GET  /note/icon.png, /note/badge.png   a notification's pictures, outside the sign-in so a
 //                            phone can fetch them after its Access session ends (web/routes.ts)
 //   GET  /health             the version and commit deployed, for ci.yml and `ship door check`,
-//                            and the door App's install as GitHub says it (its reach and
-//                            permissions, nothing secret), so the PC can check it without its key
+//                            the door App's install as GitHub says it (its reach and
+//                            permissions, nothing secret), so the PC can check it without its key,
+//                            and whether notify answers (ADR 0082)
 // No sign-in in front of the door: each route proves who's calling. Access guards /admin and
 // /guest, each with its own application.
 // An error never shows its insides.
@@ -35,7 +36,7 @@ import { channelOf } from "./channels/index.ts";
 import { doorIn } from "./door-in.ts";
 import { replied } from "./door-out.ts";
 import type { Deps, Env } from "./env.ts";
-import { GITHUB_NEEDS, json, logOf, missing, obj } from "./env.ts";
+import { GITHUB_NEEDS, json, logOf, missing, notifyOf, obj } from "./env.ts";
 import { fileOut, forgetFiles } from "./files.ts";
 import { appJwt, DoorKeyRefused, github } from "./github.ts";
 import { guestOut } from "./guests.ts";
@@ -104,16 +105,41 @@ async function doorFacts(env: Env, deps: Deps) {
   }
 }
 
-/** What /health says: its version (shipify's), the commit deployed, that it's the edge, the App. */
-export const health = async (env: Env, deps: Deps) =>
-  json({
+/**
+ * Whether notify answers (ADR 0082): `ok` when it gives Shipify's key, else why not. Kept a minute:
+ * /health is public, and each check is a call to notify.
+ */
+async function notifyFact(env: Env, deps: Deps): Promise<string> {
+  const notify = notifyOf(env);
+  if (!notify) return "not bound";
+  return cached(
+    "health:notify",
+    60_000,
+    async () => {
+      const r = await notify.key();
+      if (!r.ok) throw new Error(r.why);
+      return "ok";
+    },
+    deps.now(),
+  ).catch(() => "not answering");
+}
+
+/**
+ * What /health says: its version (shipify's), the commit deployed, that it's the edge, the App, and
+ * whether notify answers (ci.yml waits for both).
+ */
+export const health = async (env: Env, deps: Deps) => {
+  const [door, notify] = await Promise.all([doorFacts(env, deps), notifyFact(env, deps)]);
+  return json({
     status: "ok",
     app: "shipify-edge",
     version: pkg.version,
     commit: env.GIT_SHA ?? "dev",
     time: new Date(deps.now()).toISOString(),
-    door: await doorFacts(env, deps),
+    door,
+    notify,
   });
+};
 
 export async function handle(req: Request, env: Env, deps: Deps): Promise<Response> {
   useTimeZone(zoneOf(env));

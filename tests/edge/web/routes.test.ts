@@ -27,7 +27,8 @@ import { clearSeen } from "../../../edge/src/web/gh.ts";
 import { clearBuilt, INBOX_FULL, nextStep } from "../../../edge/src/web/reads.ts";
 import { MERMAID, PDFJS } from "../../../edge/src/web/routes.ts";
 import { ROOT } from "../../helpers.ts";
-import { browser, pushKey } from "../browser.ts";
+import { browser } from "../../notify/browser.ts";
+import { localBox } from "../../notify/local.ts";
 import {
   APP_ID,
   DOOR,
@@ -953,6 +954,120 @@ describe("what the page reads", () => {
     expect(
       (await t.call("/admin/chat/api/list", { headers: { "if-none-match": etag } })).status,
     ).toBe(304);
+  });
+
+  it("the list and Setup say when GitHub's machines take the runs: no box online, the backup on (ADR 0083)", async () => {
+    clearCaches();
+    const t = setUp();
+    t.f.w.runners[0] = { ...t.f.w.runners[0], status: "offline" } as never;
+    const off = await (await t.call("/admin/chat/api/list")).json();
+    expect(off.backup).toBeUndefined();
+    expect((await (await t.call("/admin/chat/api/setup")).json()).backup).toBeUndefined();
+    clearCaches();
+    t.f.w.variables.SHIPIFY_BACKUP = "github";
+    const on = await (await t.call("/admin/chat/api/list")).json();
+    expect(on.backup).toBe("on");
+    expect(on.boxes).toEqual([{ name: "pi", online: false, slots: 1, busy: 0 }]);
+    expect((await (await t.call("/admin/chat/api/setup")).json()).backup).toBe("on");
+  });
+
+  // Task #868: a run that came in before GitHub saw the box go waits for no watch while you look.
+  it("asks for the backup when the list sees a task's run wait with no box online, once, and says it's switching", async () => {
+    const t = setUp();
+    const status = t.f.issue({
+      title: "Shipify status",
+      labels: ["shipify-status"],
+      body: `<!-- shipify-status ${JSON.stringify({ v: 2, watch: {}, boxes: { pi: {} }, alerted: [] })} -->`,
+    });
+    const task = t.f.issue({ title: "hi", body: "hi" });
+    t.f.w.runners[0] = { ...t.f.w.runners[0], status: "offline" } as never;
+    t.f.w.runs["task.yml"] = [
+      {
+        id: 90,
+        status: "queued",
+        conclusion: null,
+        display_title: `task #${task.number}`,
+        created_at: new Date(t.f.w.at).toISOString(),
+      },
+    ] as never;
+    const l = await (await t.call("/admin/chat/api/list")).json();
+    expect(l.backup).toBe("asked");
+    const rung = () => t.f.w.comments.filter((c) => c.issue === status.number);
+    expect(rung()).toHaveLength(1);
+    expect(rung()[0]?.body).toContain('"backup":"on"');
+    expect(status.labels).toContain("watch:alert-github");
+    // Setup says it too, and the list's next looks ring nothing more.
+    expect((await (await t.call("/admin/chat/api/setup")).json()).backup).toBe("asked");
+    status.labels = ["shipify-status"];
+    t.f.later(60_000);
+    expect((await (await t.call("/admin/chat/api/list")).json()).backup).toBe("asked");
+    expect(rung()).toHaveLength(1);
+    expect(status.labels).toEqual(["shipify-status"]);
+  });
+
+  it("rings nothing from the list with a box online, no run waiting, or the switch refused", async () => {
+    const record = (alerted: string[]) =>
+      `<!-- shipify-status ${JSON.stringify({ v: 2, watch: {}, boxes: { pi: {} }, alerted })} -->`;
+    const queued = (n: number) =>
+      [{ id: 90, status: "queued", conclusion: null, display_title: `task #${n}` }] as never;
+    // A box online: its run starts there.
+    const up = setUp();
+    const s1 = up.f.issue({
+      title: "Shipify status",
+      labels: ["shipify-status"],
+      body: record([]),
+    });
+    up.f.w.runs["task.yml"] = queued(up.f.issue({ title: "hi", body: "hi" }).number);
+    expect((await (await up.call("/admin/chat/api/list")).json()).backup).toBeUndefined();
+    // No box online, nothing waiting: nothing to switch for.
+    const idle = setUp();
+    const s2 = idle.f.issue({
+      title: "Shipify status",
+      labels: ["shipify-status"],
+      body: record([]),
+    });
+    idle.f.w.runners[0] = { ...idle.f.w.runners[0], status: "offline" } as never;
+    expect((await (await idle.call("/admin/chat/api/list")).json()).backup).toBeUndefined();
+    // GitHub refused the switch's write: the watch asks hourly, the list doesn't.
+    const no = setUp();
+    const s3 = no.f.issue({
+      title: "Shipify status",
+      labels: ["shipify-status"],
+      body: record(["backup:refused"]),
+    });
+    no.f.w.runners[0] = { ...no.f.w.runners[0], status: "offline" } as never;
+    no.f.w.runs["task.yml"] = queued(no.f.issue({ title: "hi", body: "hi" }).number);
+    expect((await (await no.call("/admin/chat/api/list")).json()).backup).toBeUndefined();
+    for (const [t, s] of [
+      [up, s1],
+      [idle, s2],
+      [no, s3],
+    ] as const) {
+      expect(t.f.w.comments.filter((c) => c.issue === s.number)).toEqual([]);
+      expect(s.labels).toEqual(["shipify-status"]);
+    }
+  });
+
+  it("a message sent with no box online says where it runs, under it in its thread (ADR 0083)", async () => {
+    const t = setUp();
+    t.f.issue({
+      title: "Shipify status",
+      labels: ["shipify-status"],
+      body: `<!-- shipify-status ${JSON.stringify({ v: 2, watch: {}, boxes: { pi: {} }, alerted: [] })} -->`,
+    });
+    const up = await (
+      await t.post("/admin/chat/api/send", { id: "abcdefgh1", words: "hi" })
+    ).json();
+    expect(up.note).toBeUndefined();
+    t.f.w.runners[0] = { ...t.f.w.runners[0], status: "offline" } as never;
+    clearCaches();
+    const sent = await (
+      await t.post("/admin/chat/api/send", { id: "abcdefgh2", task: up.task, words: "and this" })
+    ).json();
+    expect(sent).toMatchObject({
+      task: up.task,
+      note: "No box is online, so Shipify is turning on GitHub's machines as the backup: it starts there in a minute or two.",
+    });
   });
 
   // A moment's hiccup isn't shown: a read is tried once more, and when GitHub still isn't read, the
@@ -2521,6 +2636,25 @@ describe("sub-tasks (ADR 0066)", () => {
     expect(graphql(t)).toBe(0);
   });
 
+  // ADR 0085: a joined part's first line names its parent too; the parent's status says the join.
+  it("a joined split: its parts' parent, and the join from the parent's status", async () => {
+    const t = setUp();
+    const { parent, b } = split(t);
+    b.body = `Part of #${parent.number}, joined\n\nThe brief.`;
+    const part = await (await t.call(`/admin/chat/api/task/${b.number}`)).json();
+    expect(part.task.parent).toBe(parent.number);
+    expect(part.task.join).toBeUndefined();
+    // Anything else on that line isn't a part's.
+    const odd = t.f.issue({ title: "odd", body: `Part of #${parent.number}, joined later` });
+    const o = await (await t.call(`/admin/chat/api/task/${odd.number}`)).json();
+    expect(o.task.parent).toBeUndefined();
+    const line = `<!-- shipify-task ${JSON.stringify({ v: 2, join: "waits" })} -->`;
+    t.f.comment(parent.number, `${line}\nThe parts run.`, RUN);
+    const th = await (await t.call(`/admin/chat/api/task/${parent.number}`)).json();
+    expect(th.task.plan).toHaveLength(4);
+    expect(th.task.join).toBe("waits");
+  });
+
   it("a plan GitHub can't read leaves the card out, never the thread", async () => {
     const t = setUp();
     const { parent } = split(t);
@@ -2531,20 +2665,27 @@ describe("sub-tasks (ADR 0066)", () => {
   });
 });
 
-describe("notifications (ADR 0050)", () => {
+describe("notifications (ADR 0050), through notify (ADR 0082)", () => {
   const on = async (t: ReturnType<typeof setUp>, endpoint?: string) =>
     t.post("/admin/chat/api/push", { on: (await browser(endpoint)).subscription });
   const ids = async (r: Response) =>
     ((await r.json()).devices as { id: string; service: string }[]).map((d) => d.service);
+  /** notify bound as the edge's NOTIFY: its real code, on the test's clock and network. */
+  const bound = (t: ReturnType<typeof setUp>) => {
+    const box = localBox("shipify", { now: t.f.deps.now, fetch: t.f.deps.fetch });
+    (t.env as unknown as { NOTIFY: unknown }).NOTIFY = box.notify;
+    return box;
+  };
 
-  it("the menu has the key only when the edge has one, and Setup lists the devices", async () => {
+  it("the menu has notify's key only when the edge is bound to it, and Setup lists the devices", async () => {
     const t = setUp();
     expect((await (await t.call("/admin/chat/api/menu")).json()).notifications).toBeUndefined();
     expect((await (await t.call("/admin/chat/api/setup")).json()).devices).toBeUndefined();
     expect((await on(t)).status).toBe(409);
-    t.env.WEB_PUSH_KEY = pushKey();
+    const box = bound(t);
     const menu = await (await t.call("/admin/chat/api/menu")).json();
     expect(Buffer.from(menu.notifications.key, "base64url")).toHaveLength(65);
+    expect(menu.notifications.key).toBe(((await box.notify.key()) as { key: string }).key);
     expect((await on(t)).status).toBe(200);
     const setup = await (await t.call("/admin/chat/api/setup")).json();
     expect(setup.devices).toEqual([
@@ -2554,41 +2695,44 @@ describe("notifications (ADR 0050)", () => {
     expect(JSON.stringify(setup)).not.toContain("fcm.googleapis.com");
   });
 
-  it("turns on a device, keeps it once, and turns it off by its address", async () => {
+  it("turns on a device for the signed-in chat, keeps it once, and turns it off by its address", async () => {
     const t = setUp();
-    t.env.WEB_PUSH_KEY = pushKey();
+    const box = bound(t);
     const b = await browser("https://web.push.apple.com/QGxyz");
     const sub = { on: b.subscription };
     expect(await ids(await t.post("/admin/chat/api/push", sub))).toEqual(["Apple"]);
-    const writes = t.store.state.puts;
-    // The same again (the page opening): no write.
     expect(await ids(await t.post("/admin/chat/api/push", sub))).toEqual(["Apple"]);
-    expect(t.store.state.puts).toBe(writes);
+    const listed = await box.notify.list("me");
+    expect(listed.ok && listed.devices.map((d) => d.service)).toEqual(["Apple"]);
     const off = await t.post("/admin/chat/api/push", { off: b.subscription.endpoint });
     expect(await ids(off)).toEqual([]);
-    expect(t.store.items.get("push:web:me")?.bytes).toEqual(new TextEncoder().encode("[]"));
+    // The edge keeps no device of its own.
+    expect([...t.store.items.keys()].filter((k) => k.startsWith("push:"))).toEqual([]);
   });
 
   it("keeps 5 devices: a sixth replaces the oldest", async () => {
     const t = setUp();
-    t.env.WEB_PUSH_KEY = pushKey();
+    bound(t);
+    let last: Response | undefined;
     for (const n of [1, 2, 3, 4, 5, 6]) {
       t.f.later(1_000);
-      await on(t, `https://fcm.googleapis.com/fcm/send/d${n}`);
+      last = await on(t, `https://fcm.googleapis.com/fcm/send/d${n}`);
     }
-    const kept = JSON.parse(new TextDecoder().decode(t.store.items.get("push:web:me")?.bytes));
-    expect(kept.map((d: { endpoint: string }) => d.endpoint.slice(-2))).toEqual([
-      "d2",
-      "d3",
-      "d4",
-      "d5",
-      "d6",
-    ]);
+    expect(await ids(last as Response)).toHaveLength(5);
+  });
+
+  it("says so when notify doesn't answer", async () => {
+    const t = setUp();
+    (t.env as unknown as { NOTIFY: unknown }).NOTIFY = {
+      ...localBox().notify,
+      save: () => Promise.reject(new Error("down")),
+    };
+    expect((await on(t)).status).toBe(503);
   });
 
   it("refuses a device on another address, a POST from elsewhere, and anyone not signed in", async () => {
     const t = setUp();
-    t.env.WEB_PUSH_KEY = pushKey();
+    const box = bound(t);
     const evil = await browser("https://evil.example.com/push/1");
     expect((await t.post("/admin/chat/api/push", { on: evil.subscription })).status).toBe(400);
     expect((await t.post("/admin/chat/api/push", { on: "x", off: "y" })).status).toBe(400);
@@ -2605,24 +2749,25 @@ describe("notifications (ADR 0050)", () => {
       false,
     );
     expect(unsigned.status).toBe(403);
-    expect(t.store.items.has("push:web:me")).toBe(false);
+    const listed = await box.notify.list("me");
+    expect(listed.ok && listed.devices).toEqual([]);
   });
 
   it("an alert with no task says its first sentence and opens the chat", async () => {
     const t = setUp();
-    t.env.WEB_PUSH_KEY = pushKey();
-    const b = await browser();
-    await t.post("/admin/chat/api/push", { on: b.subscription });
     const got: Uint8Array[] = [];
-    const deps = {
-      ...t.f.deps,
+    const box = localBox("shipify", {
+      now: t.f.deps.now,
       fetch: async (_: string, init?: RequestInit) => {
         got.push(new Uint8Array(init?.body as Uint8Array));
         return new Response(null, { status: 201 });
       },
-    };
+    });
+    (t.env as unknown as { NOTIFY: unknown }).NOTIFY = box.notify;
+    const b = await browser();
+    await t.post("/admin/chat/api/push", { on: b.subscription });
     const said = alertOf("The door App's key was refused.", "Run pnpm ship door setup --new.");
-    await web.send(t.env, deps, "me", said);
+    await web.send(t.env, t.f.deps, "me", said);
     expect(JSON.parse(await b.read(got[0] as Uint8Array)).notification).toEqual({
       title: "Alert",
       body: "The door App's key was refused.",

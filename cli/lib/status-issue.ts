@@ -13,6 +13,7 @@ import { z } from "zod";
 import { STATUS_LABEL } from "../contracts/labels.ts";
 import { Problem } from "../contracts/problems.ts";
 import {
+  type BackupFinding,
   holdsRecord,
   MOST_REPOS,
   pickStatusIssue,
@@ -367,26 +368,28 @@ export function readFindings(json: string): { findings: Findings; dropped: strin
 /**
  * The watch's findings on the record. Only a real change counts (a box reported offline twice is
  * reported once), and returns the comment that notifies you, if anything changed that you'd want
- * to know.
+ * to know. `switching`: the backup switch the alert started, whose own message says the boxes
+ * offline (on) or back (off) and more, so those boxes' lines are left to it (ADR 0084): one
+ * message each way. They stay in Recent.
  */
 export function applyFindings(
   s: StatusIssueState,
   f: Findings,
   at = new Date().toISOString(),
+  switching?: BackupFinding,
 ): string | undefined {
   const lines: string[] = [];
+  const offline: string[] = [];
   for (const [name, state] of Object.entries(f.boxes)) {
     const b = s.boxes[name];
     if (state === "offline" && !b?.offline) {
       s.boxes[name] = { facts: [], ...b, offline: at };
       addEvent(s, `${name} went offline`, at);
-      lines.push(
-        `**${name}** is offline: it didn't answer twice, 4 minutes apart. Runs wait in the queue for a box, up to 24 hours.`,
-      );
+      offline.push(name);
     } else if (state === "online" && b?.offline) {
       b.offline = undefined;
       addEvent(s, `${name} is back online`, at);
-      lines.push(`**${name}** is back online.`);
+      if (switching !== "off") lines.push(`**${name}** is back online.`);
     } else if (state === "online" && !b) {
       s.boxes[name] = { facts: [] };
       addEvent(s, `${name} joined`, at);
@@ -396,6 +399,13 @@ export function applyFindings(
       addEvent(s, `${name} was removed`, at);
     }
   }
+  // Who takes its tasks meanwhile: your other boxes, or GitHub's machines while none is online
+  // (ADR 0083; the switch says when it's on, or why it couldn't be).
+  const alone = Object.values(s.boxes).every((b) => b.offline);
+  for (const name of switching === "on" ? [] : offline)
+    lines.push(
+      `**${name}** is offline. ${alone ? "GitHub's machines take tasks while no box is online (the backup)." : "Your other boxes take its tasks."}`,
+    );
   for (const [id, state] of Object.entries(f.apps)) {
     let a = s.apps.find((x) => x.id === id);
     const failing = Boolean(a?.failing);

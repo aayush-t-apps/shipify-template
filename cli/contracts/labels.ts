@@ -44,6 +44,59 @@ export const BOX_LABEL = "shipify-box";
 export const boxOf = (r: { name: string; labels: { name: string }[] }) =>
   r.labels.map((l) => /^box-(.+)$/.exec(l.name)?.[1]).find(Boolean) ?? r.name;
 
+/** A runner as GitHub lists it: a box's slot when it has BOX_LABEL. */
+export interface Slot {
+  name: string;
+  status: string;
+  busy?: boolean;
+  labels: { name: string }[];
+}
+
+/**
+ * A slot is up when GitHub lists it online or busy. GitHub's list can say a slot is offline for many
+ * minutes while it takes and runs jobs (task #876): what the slot does wins, so a slot that runs a
+ * job is busy (`atWork`), and up. The door, the watch, the chat and the backup switch all ask this.
+ */
+export const slotUp = (r: Pick<Slot, "status" | "busy">) =>
+  r.status === "online" || r.busy === true;
+
+/** Each box up or not, from its slots (one runner each): up when any slot is. */
+export function boxesUp(list: Slot[]): Map<string, boolean> {
+  const up = new Map<string, boolean>();
+  for (const r of list.filter((x) => x.labels.some((l) => l.name === BOX_LABEL)))
+    up.set(boxOf(r), (up.get(boxOf(r)) ?? false) || slotUp(r));
+  return up;
+}
+
+/** Whether a box has no slot up on the list alone: only then are the runs in progress read. */
+export const boxDown = (list: Slot[]) => [...boxesUp(list).values()].some((up) => !up);
+
+/** Runs in progress whose jobs are read (`atWork`): each box slot runs one job at a time. */
+export const RUNS_AT_WORK = 5;
+/** The runs in progress, newest first, RUNS_AT_WORK of them. */
+export const runsAtWorkPath = (repo: string) =>
+  `repos/${repo}/actions/runs?status=in_progress&per_page=${RUNS_AT_WORK}`;
+/** A run's latest jobs, each with the runner it runs on. */
+export const runJobsPath = (repo: string, run: number) =>
+  `repos/${repo}/actions/runs/${run}/jobs?filter=latest&per_page=20`;
+
+/** A job as a run's jobs list gives it. */
+export interface JobOn {
+  status: string;
+  runner_name?: string | null;
+}
+
+/**
+ * The slots as their jobs show them: a slot that a job in progress runs on is busy, and so up,
+ * whatever GitHub's runner list says (task #876).
+ */
+export function atWork<T extends Slot>(list: T[], jobs: JobOn[]): T[] {
+  const on = new Set(
+    jobs.flatMap((j) => (j.status === "in_progress" && j.runner_name ? [j.runner_name] : [])),
+  );
+  return list.map((r) => (on.has(r.name) && !r.busy ? { ...r, busy: true } : r));
+}
+
 /**
  * Who a run's own steps write the record as: the workflow's token (SHIPIFY_ISSUES_TOKEN). The agent
  * never holds it (it has the bot's token, for PRs), so replies and status comments count only from
@@ -80,6 +133,7 @@ export const EVENTS = [
   "door.in.written",
   "door.in.answered",
   "door.in.refused",
+  "door.in.backup",
   "door.out.sent",
   "door.out.failed",
   "door.file.served",

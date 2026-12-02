@@ -567,6 +567,29 @@ describe("the page", () => {
         // A closed task, or one that takes no words here: no button sends anything.
         m.plan(v, thread({ open: false, started: true }));
         expect(buttons()).toEqual([]);
+        // A joined split (ADR 0085): its line, and a Join row that waits while a part is open.
+        const line = "The parts run at the same time, then join into one PR or one answer.";
+        expect((box.children[1] as El).textContent).not.toContain(line);
+        m.plan(v, thread({ join: "waits", state: "open" }));
+        const joined = box.children[1] as El;
+        expect(joined.textContent).toContain(line);
+        const last = () =>
+          (box.children[1] as El)
+            .all()
+            .filter((e) => e.tag === "li")
+            .at(-1) as El;
+        expect(last().textContent).toBe("Joinwaits for every part");
+        // Every part closed: the task's own state, and its mark.
+        const shut = plan.map((x) => ({ ...x, state: "closed", ready: undefined }));
+        m.plan(v, thread({ plan: shut, join: "ran", state: "working" }));
+        expect(last().textContent).toBe("JoinWorking");
+        expect(
+          last()
+            .all()
+            .some((e) => e.className === "mark working"),
+        ).toBe(true);
+        m.plan(v, thread({ plan: shut, join: "ran", state: "closed", open: false }));
+        expect(last().textContent).toBe("JoinClosed");
       } finally {
         vi.unstubAllGlobals();
       }

@@ -3,19 +3,22 @@
 //   due          a repeat's time came, or the daily run is due, or a task is deploying: ring
 //                `watch:due` on the status task (the due run follows deploys, and keeps
 //                recipes and their tasks in step; a merge that touches recipes/ starts one itself)
-//   stopped      a task whose run died (its status says `working · <run>` and that run ended):
-//                marked Stopped (`stuck`), and one alert; your `continue` carries it on (ADR
-//                0042). Words that wait with no run for 10 minutes: a run started for them once
-//                more, by a comment of the door App's (task #786); Stopped and told only when
-//                that one doesn't answer in 10 minutes either. Never the status task, notebook or
+//   stopped      a task whose run died (its status says `working · <run>` and that run ended), or
+//                whose words waited with no run for 10 minutes: started once more, by a comment
+//                of the door App's (task #786, task #853); a run that died carries on as
+//                `continue` would. Only when that one dies too, or doesn't answer in 10 minutes:
+//                marked Stopped (`stuck`), said on the task (a run that died) and in one alert;
+//                your `continue` carries it on (ADR 0042). Never the status task, notebook or
 //                Library pages, or pull requests; a project's own opening waits for no run
 //                (ADR 0069)
 //   notice       a run's reply with no mark of the door's after 2 minutes: one short notice to each
 //                chat it was for, with its link, then 😕; if that can't be sent either, a note on
 //                the status task. A reply is never sent twice
-//   guard        boxes offline and back, apps failing (their public /health), each chat channel's
+//   guard        boxes offline (4 minutes on, or at once when every box is and a task's run waits)
+//                and back, apps failing (their public /health), each chat channel's
 //                own health (its adapter's, its menu kept in step), key dates (SHIPIFY_KEY_DATES) and runners near
-//                GitHub's 30-day update limit
+//                GitHub's 30-day update limit; and the backup switch (SHIPIFY_BACKUP, ADR 0083) when
+//                it disagrees with the boxes, asked again at most once an hour
 //   pin          the status pinned in a chat (`/ping pin`), edited in place, silently, when what it
 //                says changed; unpinned, it's left alone
 //   alerts      what it found, in a door-App comment on the status task, then `watch:alert`
@@ -24,6 +27,8 @@
 // alert, and leaves the rest for the next tick. It keeps nothing between ticks.
 import {
   againLine,
+  BACKUP_RETRY,
+  boxesUp,
   DEPLOYING_LABEL,
   type Findings,
   isAgain,
@@ -40,7 +45,7 @@ import {
   useTimeZone,
   WATCH_LABELS,
 } from "../../cli/contracts/index.ts";
-import { emptyFindings, ring, sayFindings } from "./alerts.ts";
+import { emptyFindings, keepBackupAsked, ring, sayFindings } from "./alerts.ts";
 import { cached, forget, recall, remember } from "./cache.ts";
 import type { Health } from "./channels/channel.ts";
 import { CHANNELS, channelOf } from "./channels/index.ts";
@@ -60,8 +65,6 @@ import {
 } from "./github.ts";
 import { pinOf } from "./guide.ts";
 import {
-  BOX_LABEL,
-  boxOf,
   chatsIn,
   chatsOf,
   lastPeople,
@@ -90,14 +93,25 @@ export const QUIET_MS = 10 * MINUTE;
 /** The watch's comment that starts a run once more, after its again line: what you read. */
 const AGAIN_WORDS =
   "No run answered your words here for 10 minutes, so Shipify started one for them again.";
+/** Its comment that starts a task once more whose run ended before it finished (task #853). */
+const RESTART_WORDS =
+  "This task's run stopped before it finished (the box restarted, or the run broke off), so Shipify started it once more.";
+/** Added to that comment when no run carried it on either: an edit starts no run. */
+const STOPPED_WORDS =
+  "No run carried it on (it stopped early too, or never started), so it's Stopped: reply `continue` to carry it on from where it got to, or close it.";
 /** At most this many tasks started once more or marked Stopped, and replies noticed, in one tick. */
 const MAX_STOPS = 3;
 const MAX_NOTICES = 5;
 /** A reply with no mark of the door's is noticed after this, and never once it's this old. */
 const NOTICE_AFTER_MS = 2 * MINUTE;
 const NOTICE_UNTIL_MS = HOUR + 10 * MINUTE;
-/** A box offline now and still offline this much later is reported: longer than a restart. */
+/**
+ * A box offline now and still offline this much later is reported: longer than a restart. Not when
+ * every box is offline and a task's run waits for one: then at once (guard).
+ */
 export const BOX_CONFIRM_MS = 4 * MINUTE;
+/** A task's run, by its run-name. */
+const TASK_RUN = /^task #\d+$/;
 /** An app failing now and still failing this much later is reported. */
 export const APP_CONFIRM_MS = MINUTE;
 /** Apps looked at, at most, in a tick: in turn, so every app is within ⌈apps ÷ 8⌉ ticks. */
@@ -244,6 +258,8 @@ export async function tick(env: Env, deps: Deps): Promise<TickReport> {
     if (await sayFindings(gh, t.status, findings, t.online)) {
       report.findings = findings;
       log.info("watch.guard", { said: true, notes: findings.notes.map((n) => n.key) });
+      // The switch asked for counts for your words' ask too (ADR 0084): no second ring.
+      if (findings.backup) await keepBackupAsked(gh, findings.backup, t.now);
     }
   } catch (e) {
     log.warn("watch.guard", { why: `alert not said: ${String((e as Error)?.message ?? e)}` });
@@ -313,7 +329,7 @@ async function read(
     ...(status.record ? { record: status.record } : {}),
     s,
     runners: list,
-    online: list.some((r) => r.status === "online" && r.labels.some((l) => l.name === BOX_LABEL)),
+    online: [...boxesUp(list).values()].some(Boolean),
     found: emptyFindings(),
     once: [],
     open: lazy(() =>
@@ -398,12 +414,13 @@ async function due(t: Tick) {
 const SKIPPED = [STATUS_LABEL, NOTEBOOK_LABEL, LIBRARY_LABEL, STUCK_LABEL];
 
 /**
- * A task that should be working and isn't: its run ended before it finished, or your words waited
- * 10 minutes with no run for them (GitHub down when you wrote, say). A run that ended early is
- * marked Stopped, and you're told once; only your `continue` carries it on (ADR 0040, ADR 0042).
- * Words no run answered are your ask, late: a run starts for them once more, by a comment of the
- * door App's (task #786), and only when that one says nothing in 10 minutes either is the task
- * Stopped and told. A few a tick, starts and marks together.
+ * A task that should be working and isn't: its run ended before it finished (a power cut, a box or
+ * slot restart), or your words waited 10 minutes with no run for them (GitHub down when you wrote,
+ * say). Either starts once more by itself, by a comment of the door App's whose event starts the
+ * run (task #786, task #853): a run that ended early carries on as your `continue` would. Only
+ * when that one ends early too, or nothing answers in 10 minutes, is the task Stopped and told
+ * once; then your `continue` carries it on (ADR 0040, ADR 0042). A few a tick, starts and marks
+ * together.
  */
 async function stopped(t: Tick) {
   const open = (await t.open()).filter(
@@ -416,12 +433,17 @@ async function stopped(t: Tick) {
   const yours = (c: RunComment) =>
     (owner !== undefined && c.user?.login?.toLowerCase() === owner) ||
     (byDoor(t.gh, c) && Boolean(readFrom(c.body)));
+  const at = (c: RunComment) => Date.parse(c.created_at);
   let marked = 0;
   for (const issue of open) {
     if (marked >= MAX_STOPS) break;
     const mine = comments.filter((c) => issueOf(c.issue_url) === issue.number);
     const statusComment = mine.find((c) => byRun(c) && (c.body ?? "").startsWith(TASK_MARK));
     const seen = statusComment ? readTaskSeen(statusComment.body) : undefined;
+    // The watch's own starts of a run here (task #786, task #853), oldest first.
+    const again = mine
+      .filter((c) => byDoor(t.gh, c) && isAgain(c.body))
+      .sort((a, b) => at(a) - at(b));
     // A status of another version (not 2): not this core's to read, so left alone.
     if (statusComment && seen?.v !== 2) continue;
     // A run of it queued or going (waiting for a box, say) reads it: it isn't Stopped.
@@ -440,6 +462,9 @@ async function stopped(t: Tick) {
       t.log.info("watch.stay.cleared", { task: issue.number });
     }
     let note: Findings["notes"][number];
+    // Where the task itself is told it's Stopped (task #853): the watch's comment that started it
+    // once more, or a new one when the read left that out.
+    let onTask: RunComment | "new" | undefined;
     if (seen?.working) {
       // Its run as the task runs' list has it (one read a tick), or read alone when it's older.
       const id = seen.working;
@@ -453,8 +478,30 @@ async function stopped(t: Tick) {
       // Ended just now: its last write may still be on its way.
       if (r && t.now - Date.parse(String(r.updated_at ?? r.created_at)) < 2 * MINUTE) continue;
       if (await busy()) continue;
-      // Ended before it finished (a box restart, a crash): your `continue` carries it on from
-      // where it got to.
+      // Ended before it finished: started once more (task #853), unless that run was the start
+      // once more (its status says `again`), or one was started since it began, or it replied
+      // and only its end went unwritten (the box went down as it finished).
+      const began = Date.parse(String(r?.created_at)) || 0;
+      const tried = again.filter((c) => at(c) > began);
+      const answered = mine.some((c) => byRun(c) && readReply(c.body) && at(c) > began);
+      if (seen.again !== id && !answered) {
+        // Its run has 10 minutes to show (it waits in the queue as busy, above).
+        if (tried.length && t.now - Math.max(...tried.map(at)) < QUIET_MS) continue;
+        if (!tried.length) {
+          marked++;
+          await t.gh.json("POST", `repos/${t.gh.repo}/issues/${issue.number}/comments`, {
+            body: `${againLine}\n${RESTART_WORDS}`,
+          });
+          t.log.info("watch.again", { task: issue.number, run: id });
+          continue;
+        }
+      }
+      // That one ended early too (its comment came before it began), or never started (its comment
+      // came after): your `continue` carries it on from where it got to. A run that replied has
+      // said its own.
+      if (!answered)
+        onTask =
+          seen.again === id ? (again.filter((c) => at(c) <= began).at(-1) ?? "new") : tried.at(-1);
       note = {
         key: `stopped:${issue.number}:${seen.working}`,
         problem: problem("stopped", {}, { where: issue.html_url }),
@@ -481,10 +528,6 @@ async function stopped(t: Tick) {
         .map((c) => Date.parse(c.created_at));
       const ownIssue =
         byDoor(t.gh, issue) || (owner !== undefined && issue.user?.login?.toLowerCase() === owner);
-      // The watch's own starts of a run for words here (task #786), by when.
-      const again = mine
-        .filter((c) => byDoor(t.gh, c) && isAgain(c.body))
-        .map((c) => Date.parse(c.created_at));
       // A task no run has answered yet (no comment but the watch's: the 100 read are only the
       // newest, so a status comment missing from them may just be older): its own words wait. A
       // project's opening starts no run (ADR 0069): only words in its thread wait.
@@ -499,7 +542,7 @@ async function stopped(t: Tick) {
       const last = Math.max(...waiting);
       if (!waiting.length || t.now - last < QUIET_MS) continue;
       // The run this duty started for them once more (task #786): its comment after your words.
-      const tried = again.filter((at) => at > last);
+      const tried = again.map(at).filter((when) => when > last);
       if (tried.length && t.now - Math.max(...tried) < QUIET_MS) continue;
       if (await busy()) continue;
       if (!tried.length) {
@@ -524,9 +567,20 @@ async function stopped(t: Tick) {
     await t.gh.json("POST", `repos/${t.gh.repo}/issues/${issue.number}/labels`, {
       labels: [STUCK_LABEL],
     });
+    t.once.push(note);
     // A stay whose box died left its label (ADR 0057): off, or task.yml would skip your `continue`.
     if (issue.labels.some((l) => l.name === STAYING_LABEL)) await dropStaying(t, issue.number);
-    t.once.push(note);
+    // Said on the task too (task #853): on the watch's comment that started it once more, as an
+    // edit starts no run. One the read left out gets a comment of its own, whose run finds the
+    // status's `again` and starts nothing.
+    if (onTask === "new")
+      await t.gh.call("POST", `repos/${t.gh.repo}/issues/${issue.number}/comments`, {
+        body: `${againLine}\n${STOPPED_WORDS}`,
+      });
+    else if (onTask)
+      await t.gh.call("PATCH", `repos/${t.gh.repo}/issues/comments/${onTask.id}`, {
+        body: `${onTask.body ?? ""}\n\n${STOPPED_WORDS}`,
+      });
     t.log.warn("watch.stopped", { task: issue.number, why: note.problem.code });
   }
 }
@@ -641,14 +695,6 @@ async function notice(t: Tick) {
 
 // ---------------------------------------------------------------- guard
 
-/** Each box online or not, from its runners (one per slot): online when any slot is. */
-export function boxesUp(list: RawRunner[]): Map<string, boolean> {
-  const up = new Map<string, boolean>();
-  for (const r of list.filter((x) => x.labels.some((l) => l.name === BOX_LABEL)))
-    up.set(boxOf(r), (up.get(boxOf(r)) ?? false) || r.status === "online");
-  return up;
-}
-
 /** What differs between the boxes and the record: offline only when every slot is. */
 export function boxChanges(list: RawRunner[], record: RecordSeen | undefined): Findings["boxes"] {
   const up = boxesUp(list);
@@ -660,6 +706,22 @@ export function boxChanges(list: RawRunner[], record: RecordSeen | undefined): F
   }
   for (const name of Object.keys(known)) if (!up.has(name)) out[name] = "gone";
   return out;
+}
+
+/**
+ * The backup switch, when it disagrees with the boxes (ADR 0083): `on` when every box is offline
+ * and it's off, or it's on and a run it couldn't move still waits (`retry`: the github job's mark,
+ * BACKUP_RETRY); `off` when a box is online and it's on. With no box at all, never `on`.
+ */
+export function backupWanted(
+  up: Map<string, boolean>,
+  on: boolean,
+  retry = false,
+): Findings["backup"] {
+  const online = [...up.values()].some(Boolean);
+  if (up.size && !online && (!on || retry)) return "on";
+  if (online && on) return "off";
+  return undefined;
 }
 
 /** A channel's health against the record: failing once (said), fine again (said), else nothing. */
@@ -714,10 +776,22 @@ async function guard(t: Tick) {
   }
   const offline = Object.keys(boxes).filter((n) => boxes[n] === "offline");
   const failing = Object.keys(appFound).filter((n) => appFound[n] === "failing");
+  // The boxes as the last look saw them: the second look's, when there was one.
+  let up = boxesUp(t.runners);
+  // A task's run that waits for a box doesn't wait out the confirmation too (ADR 0083, task #868):
+  // every box offline, the backup off and a run queued, the boxes are offline now, and the switch
+  // goes with this tick. A restart that ends a minute later turns it off again at the next.
+  const waits =
+    offline.length > 0 &&
+    !t.s.backup &&
+    ![...up.values()].some(Boolean) &&
+    (await t.runs("task.yml")).some(
+      (r) => TASK_RUN.test(r.display_title) && (r.status === "queued" || r.status === "pending"),
+    );
   await Promise.all([
-    offline.length
+    offline.length && !waits
       ? t.deps.sleep(BOX_CONFIRM_MS).then(async () => {
-          const up = boxesUp(await runners(t.gh, t.deps.now()));
+          up = boxesUp(await runners(t.gh, t.deps.now()));
           for (const n of offline) if (up.get(n)) delete boxes[n];
         })
       : undefined,
@@ -732,6 +806,8 @@ async function guard(t: Tick) {
   ]);
   t.found.boxes = boxes;
   t.found.apps = appFound;
+  const backup = backupWanted(up, t.s.backup, said.has(BACKUP_RETRY));
+  if (backup && (Object.keys(boxes).length || turn(t.now, HOUR))) t.found.backup = backup;
   // Each chat channel's own health, read every 30 minutes, and its menu kept in step.
   for (const ch of Object.values(CHANNELS)) {
     const check = ch.health;
@@ -816,7 +892,7 @@ async function pin(t: Tick) {
   for (const c of chats) {
     const keep = channelOf(c.channel)?.pin;
     if (!keep) continue;
-    p ??= pinOf(t.gh, t.runners, await t.open());
+    p ??= pinOf(t.gh, t.runners, await t.open(), t.s.backup);
     const key = `watch:pin:${c.channel}:${c.chat}`;
     if (recall(key, t.now) === p.text) continue;
     const shows = await keep(t.env, t.deps, c.chat, p.text, p.shown);

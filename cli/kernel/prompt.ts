@@ -37,6 +37,9 @@ const WHY: Record<ThinkWhy, string> = {
     "this task is a part of a split task, and it starts now (your yes on its split, your `go`, or the part it waited for merged): do this part",
   "carry-on":
     "the task first this task waited for merged: carry on from where the last run stopped, with main's fix in",
+  restart:
+    "the last run ended before it finished (a power cut, a box or slot restart), so Shipify started this one once more by itself: carry on from where it stopped, and say so in your reply",
+  join: "every part of this task's joined split has closed: join them into one result (one PR, or one answer), as `## Parts to join` says",
 };
 
 const KIND: Partial<Record<TaskTitle["kind"], string>> = {
@@ -443,7 +446,7 @@ export function buildPrompt(p: PromptInput): string {
     p.profile === "work" && p.ownRules
       ? '- `pr`: `{"kind": "closes", "title": "…", "body": "…"}` once your commits are in your clone and\n  its own tests pass (its CI checks the PR). `kind`: `closes` (finishes the task) or `part-of`.'
       : p.profile === "work"
-        ? '- `pr`: `{"kind": "closes", "lane": "tweak", "title": "…", "body": "…"}` once your commits are\n  in your clone and their tests pass (the box then runs `<ship> pr <clone> --check` and the full\n  `make verify`; if they fail, you get one round to fix them). `kind`: `closes` (finishes\n  the task), `part-of` (a change doc, or a plan), `publish` (a new project\'s first push).'
+        ? '- `pr`: `{"kind": "closes", "lane": "tweak", "title": "…", "body": "…"}` once your commits are\n  in your clone and their tests pass (the box then runs `<ship> pr <clone> --check` and the full\n  `make verify`; if they fail, you get one round to fix them). `kind`: `closes` (finishes\n  the task: a tweak, or a feature with its change doc), `part-of` (only a big change\'s doc, or a\n  new project\'s plan, before its build), `publish` (a new project\'s first push). `lane`: the\n  playbook\'s, always.'
         : "",
     // A read run asks for nothing the box would make (ADR 0044): an answer, and a question at most.
     // A guest's run (ADR 0071): files, and its own project's pages.
@@ -484,6 +487,8 @@ export function buildPrompt(p: PromptInput): string {
             '- `split`: `[{"title": "<repo>: …", "brief": "…", "after": [1]}]`, 2 to 8 parts, only when the',
             "  job is more than one PR (the playbook's \"When to split\"): listed for the owner's `yes`, then each",
             "  opens as a sub-task, and nothing starts. It comes alone: no `pr`, `work` or `calls` with it.",
+            "- `join`: `true` beside `split` for wide work that divides cleanly (the playbook's \"A joined",
+            '  split"): the parts all start at once, and a join run here makes one PR or one answer.',
             '- `first`: `{"title": "<repo>: …", "brief": "…"}`: one task, a fix on `main` this task needs',
             "  before it can go on (the playbook's \"A task first\"): listed for the owner's `yes`, then opened",
             "  and started; this task waits, and carries on by itself when it merges. It comes alone: no `pr`,",

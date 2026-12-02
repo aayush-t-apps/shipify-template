@@ -1,10 +1,10 @@
 // The web chat's fixtures for the channel conformance suite (ADR 0036): messages as the chat's own
 // routes hand them to the door, proven with the door App's key, and its "platform": the file store
-// (R2, ADR 0069), since its replies are read in place on the task, the devices it notifies (in
-// Workers KV) and a push service for them (ADR 0050).
-import { type Deps, keepDevices } from "../../../edge/src/env.ts";
-import { deviceOf } from "../../../edge/src/push.ts";
-import { browser, pushKey, pushService } from "../browser.ts";
+// (R2, ADR 0069), since its replies are read in place on the task, notify, which keeps the devices
+// it notifies (ADR 0082: its real code, on Node's SQLite), and a push service for them (ADR 0050).
+import type { Deps, NotifyCalls } from "../../../edge/src/env.ts";
+import { browser, pushService } from "../../notify/browser.ts";
+import { localBox } from "../../notify/local.ts";
 import { memoryKv } from "../kv.ts";
 import { memoryR2 } from "../r2.ts";
 import type { ChannelFixture, Mode } from "./fixture.ts";
@@ -42,13 +42,25 @@ const call = (body: string, p?: string) =>
 const msg = (m: Record<string, unknown>) =>
   JSON.stringify({ id: "abc12345", chat: "me", user: "me", words: "", forwarded: false, ...m });
 
+// notify as the edge's binding: each platform's own box, reaching that platform's push service.
+let box = localBox();
+let notifyDown = false;
+const NOTIFY = new Proxy({} as NotifyCalls, {
+  get:
+    (_, call: keyof NotifyCalls) =>
+    (...args: never[]) =>
+      notifyDown
+        ? Promise.reject(new Error("notify is down"))
+        : (box.notify[call] as (...a: never[]) => unknown)(...args),
+});
+
 export const web: ChannelFixture = {
   env: {
     SHIPIFY_DOOR_APP_KEY: KEY,
     SHIPIFY_DOOR_URL: "https://shipify.example.com",
-    WEB_PUSH_KEY: pushKey(),
     FILES: store.kv as unknown as string,
     BUCKET: r2.bucket as unknown as string,
+    NOTIFY: NOTIFY as unknown as string,
   },
   proven: (body) => call(body, PROOF),
   unproven: (body) => [call(body), call(body, "0".repeat(64))],
@@ -87,17 +99,19 @@ export const web: ChannelFixture = {
       fetch: async (input, init) =>
         (await service.take(input, init)) ?? new Response(null, { status: 599 }),
     };
+    box = localBox("shipify", { now: deps.now, fetch: deps.fetch });
+    notifyDown = false;
     return {
       deps,
       mode(m: Mode) {
         store.state.down = m === "down";
         r2.state.down = m === "down";
+        notifyDown = m === "down";
         service.status = m === "refused" ? 410 : 201;
       },
       async device() {
         const b = await browser();
-        const d = deviceOf(b.subscription);
-        if (d) await keepDevices(store.kv, "web", "me", [{ ...d, at: NOW }]);
+        await box.notify.save("me", b.subscription);
         return () => Promise.all(service.got.map((g) => b.read(g.body)));
       },
       texts: () => [],

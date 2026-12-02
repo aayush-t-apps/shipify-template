@@ -6,7 +6,10 @@ description: Adding a Shipify plug-in well (a tool, a chat channel, a stack, an 
 # Adding a plug-in well
 
 Shipify's core names no agent, gateway, tool, channel or host (`tests/core.test.ts` refuses it). A
-tool's name or URL belongs in its plug-in's data, never in a file under `cli/`. Every edge
+tool's name or URL belongs in its plug-in's data, never in a file under `cli/`. In the core (`cli/`,
+and `edge/src/` outside the adapters), a plug-in's name is never an ordinary word either, not even
+a variable or a method (`drop`, `notion`, `pi`, `telegram`): run `tests/core.test.ts` with the
+touched tests before you ask for the PR. Every edge
 plugs in through a contract (`cli/lib/plugins/`, or `edge/src/channels/channel.ts` for a chat
 channel) and passes its kind's conformance test (`tests/plugins/`, `tests/edge/channels.test.ts`,
 `tests/checks.test.ts`, `tests/recipes.test.ts`). `tests/architecture.test.ts` holds the rules: a

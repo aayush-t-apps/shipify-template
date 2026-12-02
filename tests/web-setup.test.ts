@@ -3,19 +3,17 @@
 // that only read and write shipify's variables, run as `ship add web` runs them, against the mock
 // provider's log. The sign-in and file checks ask the network, so only their verdicts are here.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Person } from "../cli/lib/people.ts";
 import { readTools } from "../cli/lib/tools.ts";
-import { publicKey } from "../edge/src/push.ts";
 import {
   ACCESS_EDIT,
   chatUrl,
   FILES_OFF,
   filesVerdict,
-  newPushKey,
   sendWithoutWeb,
   sendWithWeb,
   signinVerdict,
@@ -150,9 +148,8 @@ function world(seed: Write[], creds = "") {
           ...more,
         },
       }),
-    /** The Worker's secrets: each name, and a hash of its value. */
-    secrets: (): Record<string, string> =>
-      JSON.parse(readFileSync(worker, "utf8")).secrets as Record<string, string>,
+    /** The stand-in wrangler's state: the Worker's secrets, once any step put or took one. */
+    worker,
     writes: () =>
       readFileSync(log, "utf8")
         .trim()
@@ -198,7 +195,7 @@ describe("the web chat's setup steps, with no network", () => {
       ]);
       const gone = w.step("--remove");
       expect(gone.status, gone.stdout).toBe(0);
-      expect(gone.stdout).toContain("expire by themselves");
+      expect(gone.stdout).toContain("go by themselves");
       expect(w.step("--remove").status).toBe(0);
       expect(w.writes().slice(1)).toEqual([
         variable("SHIPIFY_PEOPLE", '[{"name":"owner","on":{"github":"owner"}}]'),
@@ -238,7 +235,7 @@ describe("the web chat's setup steps, with no network", () => {
   const CF = "CF_DEPLOY_TOKEN=cf-test\nCLOUDFLARE_ACCOUNT_ID=acct\n";
 
   it(
-    "turns on notifications: their key made once, kept on a second run, new with --new; web your default channel when you have none",
+    "turns on notifications with no key to make (notify keeps it): web your default channel when you have none",
     () => {
       const w = world(
         [variable("SHIPIFY_PEOPLE", '[{"name":"owner","on":{"github":"owner"}}]')],
@@ -246,23 +243,15 @@ describe("the web chat's setup steps, with no network", () => {
       );
       const first = w.step("notify");
       expect(first.status, first.stdout).toBe(0);
-      expect(first.stdout).toContain("notifications are on (the edge has a new key)");
-      const key = w.secrets().WEB_PUSH_KEY;
-      expect(key).toMatch(/^[0-9a-f]{64}$/);
+      expect(first.stdout).toContain("notifications are ready");
       expect(w.writes()).toEqual([variable("SHIPIFY_SEND", "web")]);
-      // Again: the key stays, and SHIPIFY_SEND isn't written twice.
-      const again = w.step("notify");
-      expect(again.stdout).toContain("the edge has the key already");
-      expect(w.secrets().WEB_PUSH_KEY).toBe(key);
+      // Again: SHIPIFY_SEND isn't written twice.
+      expect(w.step("notify").status).toBe(0);
       expect(w.writes()).toHaveLength(1);
-      // --new: a new one.
-      expect(w.step("notify", { SHIPIFY_RENEW: "1" }).stdout).toContain("a new key");
-      expect(w.secrets().WEB_PUSH_KEY).not.toBe(key);
-      // No key's value is ever printed.
-      for (const r of [first, again]) expect(`${r.stdout}${r.stderr}`).not.toMatch(/"d":/);
-      // Removed: the key's off the edge, and web off your default channels.
-      expect(w.step("--remove").stdout).toContain("its notifications' key is off the edge");
-      expect(w.secrets().WEB_PUSH_KEY).toBeUndefined();
+      // Removed: web off your default channels; nothing on the edge to take off.
+      expect(w.step("--remove").stdout).toContain("go by themselves");
+      // No secret was put on the edge, or taken off it: wrangler never ran.
+      expect(existsSync(w.worker)).toBe(false);
       expect(w.writes().at(-1)).toEqual({
         call: "deleteVariable",
         repo: "o/shipify",
@@ -280,10 +269,6 @@ describe("the web chat's setup steps, with no network", () => {
       expect(r.status, r.stdout).toBe(0);
       expect(r.stderr).toContain("pnpm ship remove telegram --yes");
       expect(w.writes()).toEqual([]);
-      // Without Cloudflare's token here, it names what's missing.
-      const bare = world([], "").step("notify");
-      expect(bare.status).toBe(1);
-      expect(bare.stdout).toContain("CF_DEPLOY_TOKEN and CLOUDFLARE_ACCOUNT_ID");
     },
     SETUP_TIMEOUT,
   );
@@ -295,9 +280,5 @@ describe("your default channels, with and without the web chat", () => {
     expect(sendWithWeb(["telegram"])).toBeUndefined();
     expect(sendWithoutWeb(["telegram", "web"])).toEqual(["telegram"]);
     expect(sendWithoutWeb(["telegram"])).toBeUndefined();
-  });
-
-  it("makes a key the edge reads: P-256, its public half inside", () => {
-    expect(Buffer.from(publicKey(newPushKey()) ?? "", "base64url")).toHaveLength(65);
   });
 });

@@ -44,3 +44,28 @@
 - **Ask:** the page jumps back after a layout change.
 - **Without it:** the agent changed its own scroll code, but the browser moved the position itself (scroll snap, scroll anchoring).
 - **Done well:** log the position on each scroll event first, and find what moves it.
+
+### 8. A cached page taken as a live server
+- **Ask:** the app's page opens, but every API call fails.
+- **Without it:** the run took the open page as proof that the server answered. A service worker served the page from its cache, and the fault sat in front of the server.
+- **Done well:** check whether a service worker serves the page first. A cached page proves nothing about the server.
+
+### 9. A client certificate that HTTP/3 left out
+- **Ask:** a site behind a client-certificate check works in the phone app but fails in desktop browsers.
+- **Without it:** the run checked the certificates and the setup, which were right. The browser sent no certificate over HTTP/3, and the lock rule blocked the connection.
+- **Done well:** test with HTTP/3 (QUIC) off first.
+
+### 10. A zone-wide switch for one host
+- **Ask:** one host needs a setting changed to work.
+- **Without it:** the run offered one switch that changes the setting for the whole zone, without a rule for that host alone.
+- **Done well:** look for a rule that covers only that host first. Offer the zone-wide or account-wide switch only as the fallback, and say what it changes for the rest.
+
+### 11. A failing test the change didn't touch
+- **Ask:** a check fails after a change, on a test the change didn't touch.
+- **Without it:** the run looked for the cause in its change. The test's `git commit` relied on git's guessed identity ("Author identity unknown"), so it passed on GitHub's machines and failed on the box.
+- **Done well:** run that test on `main`'s code in the same place first. If it fails there too, the change isn't the cause.
+
+### 12. "That log needs admin rights"
+- **Ask:** the box went offline overnight; find out why.
+- **Without it:** the run said it couldn't prove the cause, because the log it wanted needed admin rights.
+- **Done well:** read the world-readable traces first: the journal's file names and times (a `.journal~` file marks an unclean stop), `/var/lib/smartmontools`, `/run/systemd/network`, and on a Pi the reset reason under `/proc/device-tree` and `/sys/bus/nvmem`.

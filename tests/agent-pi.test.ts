@@ -489,7 +489,7 @@ describe("an agent on a box", () => {
       return { status: 0, stdout: "1.0.2", stderr: "" };
     }) as never;
     const pi = h.executors.pi as NonNullable<typeof h.executors.pi>;
-    const bin = installAgent("pi", pi, at, run);
+    const bin = installAgent("pi", pi, at, run, false);
     expect(bin).toBe(join(at, "pi", "1.0.2", "bin"));
     const [flock] = calls;
     expect(flock?.[0]).toBe("flock");
@@ -501,7 +501,7 @@ describe("an agent on a box", () => {
     const where = installedAt("pi", pi, at) as NonNullable<ReturnType<typeof installedAt>>;
     mkdirSync(where.prefix, { recursive: true });
     writeFileSync(where.done, "");
-    expect(installAgent("pi", pi, at, run)).toBe(bin);
+    expect(installAgent("pi", pi, at, run, false)).toBe(bin);
     expect(calls).toHaveLength(1);
     // Claude Code keeps the folder it has today.
     const claude = h.executors.claude as NonNullable<typeof h.executors.claude>;
@@ -532,12 +532,12 @@ describe("an agent on a box", () => {
       cmd === "flock"
         ? spawnSync(args[1] as string, args.slice(2), o)
         : spawnSync(cmd, args, o)) as never;
-    installAgent("pi", entry, at, run);
+    installAgent("pi", entry, at, run, false);
     expect(readFileSync(where.program, "utf8")).toContain("echo 1.0.2");
     expect(existsSync(join(where.prefix, "half"))).toBe(false);
     // Marked once its program starts: the next run installs nothing.
     writeFileSync(join(where.prefix, "kept"), "");
-    installAgent("pi", entry, at, run);
+    installAgent("pi", entry, at, run, false);
     expect(existsSync(join(where.prefix, "kept"))).toBe(true);
     // One made before the mark that starts is kept and marked, never pulled from a running slot,
     // and opened to the agents' users first (one made under the runner's umask is only its own).
@@ -545,9 +545,20 @@ describe("an agent on a box", () => {
     chmodSync(join(where.prefix, "kept"), 0o600);
     chmodSync(where.prefix, 0o700);
     chmodSync(where.dir, 0o700);
-    installAgent("pi", entry, at, run);
+    installAgent("pi", entry, at, run, false);
     expect([existsSync(join(where.prefix, "kept")), existsSync(where.done)]).toEqual([true, true]);
     const mode = (p: string) => statSync(p).mode & 0o777;
+    expect([mode(where.dir), mode(where.prefix), mode(join(where.prefix, "kept"))]).toEqual([
+      0o755, 0o755, 0o644,
+    ]);
+    // On GitHub's machine (ADR 0083), a marked install from Actions' cache, unpacked under any
+    // umask, is opened to the agent's user each run; on a box it isn't walked again.
+    chmodSync(join(where.prefix, "kept"), 0o600);
+    chmodSync(where.prefix, 0o700);
+    chmodSync(where.dir, 0o700);
+    installAgent("pi", entry, at, run, false);
+    expect(mode(where.prefix)).toBe(0o700);
+    installAgent("pi", entry, at, run, true);
     expect([mode(where.dir), mode(where.prefix), mode(join(where.prefix, "kept"))]).toEqual([
       0o755, 0o755, 0o644,
     ]);
@@ -556,7 +567,9 @@ describe("an agent on a box", () => {
   it("says why when it doesn't install, or doesn't start", () => {
     const pi = h.executors.pi as NonNullable<typeof h.executors.pi>;
     const fail = (() => ({ status: 1, stdout: "", stderr: "npm ERR! 404" })) as never;
-    expect(() => installAgent("pi", pi, tools(), fail)).toThrow(/didn't install: npm ERR! 404/);
+    expect(() => installAgent("pi", pi, tools(), fail, false)).toThrow(
+      /didn't install: npm ERR! 404/,
+    );
   });
 
   it("keeps each agent's pinned version and the two newest of Shipify's Node, and nothing else", () => {

@@ -1,9 +1,8 @@
 // The web chat's setup, the parts that only read (ADR 0036, "Setup"): what a stranger's visit to
 // /admin/chat says about the sign-in, whether the deployed edge has its file store bound, your
-// entry in SHIPIFY_PEOPLE with and without its id on the chat, your default channels with and
-// without it, and the notifications' key (ADR 0050). No network and no files here, so tests read
-// them as they are; tools/web/setup.ts does the asking.
-import { generateKeyPairSync } from "node:crypto";
+// entry in SHIPIFY_PEOPLE with and without its id on the chat, and your default channels with and
+// without it. No network and no files here, so tests read them as they are; tools/web/setup.ts
+// does the asking.
 import { type Person, withId } from "../../cli/lib/people.ts";
 
 /** The chat's address on the edge. */
@@ -104,12 +103,3 @@ export const sendWithWeb = (send: string[]): string[] | undefined =>
 /** Your default channels without the web chat; nothing when it isn't there. */
 export const sendWithoutWeb = (send: string[]): string[] | undefined =>
   send.includes("web") ? send.filter((c) => c !== "web") : undefined;
-
-/** The Worker's secret the web chat's notifications are signed with. */
-export const PUSH_KEY = "WEB_PUSH_KEY";
-
-/** A new key for it: P-256, as a JWK holding its public half too (edge/src/push.ts reads it). */
-export const newPushKey = () =>
-  JSON.stringify(
-    generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" }),
-  );

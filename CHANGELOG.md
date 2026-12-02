@@ -7,6 +7,283 @@ Projects pick up their stack's changes, their pipeline's included, through `pnpm
 
 ## [Unreleased]
 
+## [0.1.29] - 2026-12-02
+
+### Added
+
+- **Parts that join into one result (ADR 0085, task #885).** A split can now be **joined**: for
+  wide work that divides cleanly (parts that change different files of one repo, or a question with
+  several angles), a run proposes its split with `"join": true`. Your one Yes opens the parts and
+  starts them all at once, on any free slot of any box, or on GitHub's machines when no box is
+  online. Each part ends with its branch (pushed, with no PR and no full checks) or its answer, and
+  closes. When the last one closes, a **join** run on the task merges the branches, checks each
+  part against its brief, runs the full checks once and makes **one PR**, or writes **one answer**.
+  You review once.
+  - **The list's rules:** the task's only split; no `after`; a part that changes code names the
+    task's repo and the files it may change; a part with no code says "answer only". A list that
+    breaks one isn't shown, and the reply says which rule.
+  - **Safe when parts end together:** each part's close starts the task's run only when a read
+    after that close finds every part closed, and the task's own read decides. The join runs once.
+  - **Edge cases:** a part that fails or asks you is `needs you` on its thread, and the join waits;
+    a dropped part is left out and named; every part dropped closes the task; after your `stop`, the
+    join waits for your `go`; a part's workflow change is held out of its push, and the join makes
+    it again.
+  - **In the web chat:** the Plan card says the parts join, and ends with a **Join** row.
+  - **No helpers skill:** six baseline plans showed agents already use their helpers well;
+    `docs/agents.md` says when helpers fit and when a joined split does.
+  - Nothing to set up: no new service, key, label, setting or workflow. A second box gives more
+    parts at once.
+- **A read-only disk for the agent on GitHub's machine (ADR 0084, task #868; box setup 26).** In
+  the last backup run, 65 of its 96 seconds went to the sandbox check's walk of the whole disk,
+  which closed every file GitHub's image leaves open to every user; the agent took 8. Now, on
+  GitHub's machine, the agent and the look server see the disk read-only, through the view
+  (`/etc/shipify/view`, written by box setup's sandbox layer): a mount namespace of their own where
+  only their home, `/tmp` and `/var/tmp` are writable, made at each start and gone with it. The
+  CLI starts them through it from one function (`sudoAs()` in `cli/lib/sandbox.ts`), the kill too,
+  and starts no agent without it. The walk and setup 25's read before it are gone, so a backup run
+  should start its agent about 20 seconds after its job starts, not 80, and a short reply bill 1
+  minute, not 2 (estimates: CI's `sandbox` job shows the real time after the merge).
+  - **One check, one promise, on every machine:** before each agent, as each agent and the look
+    server, started as a run starts them, none can change `/opt`, the machine's tools,
+    `/usr/local/bin` or git's templates, and each agent can write its own folder and `/tmp`; none is
+    in the `disk` group either. On GitHub's machine the check also proves the view itself: a folder
+    and a file open to every user stay unchanged through it, in a user namespace of the agent's own
+    too. If it fails there, no agent starts (no fallback), and the next run gets a new machine.
+  - **Boxes:** nothing else changes. Each applies setup 26 by itself; it adds only those probes, a
+    `sudo` each, about a second in all on a Pi (an estimate).
+  - **"Read-only file system"** on a backup run: a command that wrote outside the project, the home
+    or `/tmp` (`npm -g`), as "permission denied" before ([troubleshooting.md](docs/troubleshooting.md#boxes)).
+    A backup run's agent is told so in its prompt.
+- **GitHub's own machines as the backup when no box is online (ADR 0083, task #864, from #862).**
+  While a box is online, nothing changes and the backup costs nothing. When every box is offline,
+  the watch finds it (or the door, as your words land: task #868, under Fixed), and the status
+  task's `github` job sets one variable, `SHIPIFY_BACKUP=github`, and moves the runs that wait for
+  a box: from then on, task runs and due runs go to GitHub's `ubuntu-24.04-arm` machines, one job a
+  run, until a box is back; then the same job deletes it. About a minute to switch on after words
+  from a chat (up to 9 with none waiting), about 7 back, said once each way in your
+  chats ("Every box is offline, so tasks run on GitHub's machines until one is back. Moved there:
+  #12."). The status page and `/ping` say "Backup on" while it is.
+  - **Each run there sets itself up, with nobody there:** Node 26 and pnpm from box setup itself,
+    Shipify's CLI and the agent's CLI from Actions' cache (saved only from `main`, before the
+    agent), and, for a run that thinks, box setup's sandbox layer and its check, right before the
+    agent. GitHub's image leaves much of its disk open to every user (`chmod -R 777` on `/opt`,
+    `/usr/share`, `/usr/local/bin`…), so there the agent sees it read-only (ADR 0084, above) and
+    the check proves that no agent can change what the job runs after it. No Tailscale, no Cockpit, nothing to install,
+    register, sign in to or approve, and nothing connects in to that machine. No stays and no
+    containers there; the agent's clock is 145 minutes (GitHub stops a job at 6 hours). Run details
+    say "GitHub's machine (backup)".
+  - **Box setup 24, in layers** (base, sandbox, box): on GitHub's machine, `SHIPIFY_LAYER=node`
+    installs the base layer's Node and pnpm alone, and `SHIPIFY_LAYER=sandbox` runs the sandbox
+    layer alone. On every box, the agents' network wall now also refuses
+    Azure's host address (168.63.129.16), and the check also proves that no agent may use `sudo`
+    or is in a group that gives the machine (`docker`, `adm`, …). Each box applies setup 24 by
+    itself.
+  - **Fail closed:** in a job, an agent runs only in a sandbox (a box's slot, or GitHub's machine
+    once its layer's check passed). Before, a run that landed off a box would have run its agent as
+    the job's own user, which has `sudo` there.
+  - **Cost:** $0 on a normal day; a down day of 20 tasks uses about 150–250 of the arm64 minutes
+    your plan includes (about $1 of its $12 a month, shared with CI). Past them, with no payment
+    method, GitHub starts no job, and tasks wait for a box as before. Nothing to set up: the bot's
+    Variables permission is part of setup already, and a switch that can't be written says so once,
+    with the fix.
+  - **A run GitHub didn't let it move** is said once in your chats, and tried again hourly until it
+    moves ("Moved to GitHub's machines: #15.").
+  - CI runs box setup's Node and its sandbox layer with the check on `ubuntu-24.04-arm` when box
+    setup or `task.yml` changes.
+- **notify, an independent Worker for notifications now or at a set time (ADR 0082, task #844, a
+  part of #841).** One small Worker, `shipify-notify` (`notify/`), with no public address, no secret
+  and nothing to set up: Shipify's CI deploys it with the edge, before it. Shipify and any app call
+  it by service binding: the app's key, save a device or turn it off, send now, set an alert (once,
+  or on days you pick at a local time, kept right through summer time), cancel and list. Each app has its
+  own Durable Object, which holds its key, devices and alerts and wakes only when an alert is due,
+  so a locked Android phone rings on time, on the free plan. An alert sets its words, tag, tap,
+  logo, badge, picture, ring or silence, and up to 2 buttons ("Snooze 5 min"). notify imports
+  nothing of Shipify's, so it can move out with its folder; Telegram and mail can come later as one
+  more part each.
+  - **Shipify's chat notifications move onto it in one go.** The edge's push code moved into
+    `notify/src/out/webpush.ts`; its key (`WEB_PUSH_KEY`), its device lists and the key step of
+    `ship add webchat` are gone. notify makes a new key, so **open the chat once on each phone
+    after the update**: it subscribes again by itself, with no question, and Setup lists it.
+    `/health` says whether notify answers.
+  - **Apps get a `notify` option** (ts-worker and ts-static 1.4.0, `stacks/_cloudflare/notify.md`):
+    a binding to notify, `/api/notify/` on the app's own site, `notify.js` for the page
+    (`notify.at(alert, when)`, `cancel`, `list`, `allow`, `off`) and one `sw.js` line. Apps keep
+    their PR previews. Nothing changes for an app without it (`ship upgrade` adds a Notifications
+    part to its `AGENTS.md`).
+  - **A page alerts only the phone it's open on:** each call carries the page's own subscription,
+    notify works out the phone from it, and there's no send. A stranger on your app can't make
+    your phone ring or read your reminders. A deploy or a preview refuses any other binding.
+  - **Limits, by themselves:** 5 devices and 20 alerts per chat or phone, 1,000 phones per app, 10
+    pushes per wake (measured: 20 took about 35 ms in workerd on a Raspberry Pi 4, so 10 keeps a
+    wake well inside the free plan's 10 ms on Cloudflare). An alert over an hour late doesn't ring;
+    a gone device goes at once, with its alerts, and one idle for 90 days goes by itself.
+  - The workflow change (`ci.yml`, held for your Yes): the edge job deploys notify first, waits for
+    `/health` to say the commit and that notify answers, rolls both back on a failure, and takes
+    the edge's old key and device lists off once.
+- **Faster starts (ADR 0081, task #839): about 3–5 s off a new chat's reply, with nothing new to
+  maintain.** One real chat, timed link by link: GitHub took 16 s, Shipify 29 s and the agent 7.5 s.
+  Each link now follows three rules (before the reply, only what it needs; nothing done twice; what
+  doesn't depend on each other, together):
+  - **A talk run's agent reads with plan's token:** one mint fewer before your reply (1.4–1.9 s).
+    Every read token of a run now has the same permissions, a PR's checks included; a work run's
+    agent still gets its own, for its project and Shipify alone.
+  - **Plan keeps the list of your repos a day, not 10 minutes** (2.3 s on 6 plans in 10). It reads
+    the list again at once when your new words name a repo it hasn't got: the title's, and each
+    one you ask it to `look at`.
+  - **👀 and "Working on it." go on as think starts,** while it gets the agent ready, as a stay's
+    turn's do (about 1.5 s). They show 1–3 s later than before, and the reply comes sooner. Marks
+    GitHub refuses are a warning now, in a run and in a stay: the answer still comes.
+  - **Two new timing lines** for the links that had none: think's start-up, part by part (files,
+    folder, clone, setup, reads, look server, settings, the agent's start), and when apply told the
+    door of each reply, and how long that took.
+  The workflow change (`task.yml`: one condition, one token choice, `checks: read` on the read
+  tokens) needs no new permission: both Apps hold `checks: read` already.
+
+### Fixed
+
+- **A box that runs a job counts as online, so the backup no longer goes on while it works (task
+  #876).** On 2026-11-30, GitHub's runner list said every workpi slot was offline from 03:01 to
+  about 03:30 UTC, while two of them took and ran #875's and #876's jobs. Shipify trusted the list
+  alone: the status task's `github` job turned GitHub's machines on as the backup at 03:02, the
+  watch said "workpi is offline", and the web chat said "No box online". Now one rule, in
+  `cli/contracts/labels.ts` (`slotUp`, `boxesUp`), decides it for the door, the watch, the chat,
+  the switch and `ship box list`: a slot is up when GitHub lists it online or busy. While a box has
+  no slot up on the list, the runner reads also read the runs in progress (5 at most) and their
+  jobs: a slot a job runs on is busy (`atWork`). While every box looks up, no new call. A box that
+  is idle while the list is wrong still counts as offline until the list catches up.
+- **The weekly clean-up's own steps never wait for a box (task #876).** Deleting the web chat's
+  old files from R2, the 30-day close, closing pages left open and clearing closed tasks' PRs and
+  branches ran only inside a box's clean-up, which skips a box the record calls offline. On
+  2026-11-30 they were overdue and waited: GitHub's runner list called workpi offline while it ran
+  jobs, so the due run went to GitHub's machine and started no clean-up. Now the due run takes them once a week itself,
+  wherever it runs, and a step that fails is said without stopping the due run. A box's clean-up
+  keeps its own work only.
+- **`docs/setup.md` no longer asks you to set a Cloudflare billing alert (task #876).** The
+  notification it named needs a paid Pro plan. The line now says why the Cloudflare side needs
+  nothing watched: on the free Workers plan, a limit stops things until 00:00 UTC and bills
+  nothing, and the weekly clean-up keeps R2, the one meter that bills, to open work.
+- **The backup switches on in about a minute, and the web chat says it (task #868).** You turned
+  workpi off to try the backup: task #867 said "Waiting for a box" for about 9 minutes (the watch's
+  next look, up to 5, then its 4-minute confirmation), then ran on GitHub's machine, and the alert
+  first said "Runs wait in the queue for a box, up to 24 hours". Now:
+  - **The door asks for the switch at once** when your words from a chat find every box offline
+    and the backup off: it rings the watch's own bell with a `backup: on` finding (once in 10
+    minutes at most, never after GitHub refused the switch's write), and "Got it" says "No box is
+    online, so Shipify is turning on GitHub's machines as the backup: it starts there in a minute
+    or two." Once it's on: "No box is online, so it runs on GitHub's machine (the backup)."
+  - **The watch doesn't wait out its 4-minute confirmation** when every box is offline and a
+    task's run already waits (words written on GitHub, say): the switch goes with that look.
+  - **The web chat asks too, while you look:** with every box offline and a task's run waiting
+    (one that came in before GitHub saw the box go), its list, read every 10 seconds while your
+    words wait, asks for the switch the same way, so the run doesn't wait for the watch's next
+    look. A switch not asked for (a refusal, a ring GitHub didn't take) is tried again a minute
+    on, never at each look.
+  - **The web chat says what happens, all the way:** the door's line shows under your message for
+    a minute (the page used to drop it once your words were on a task), and the run says
+    "Switching to GitHub's machine…" while the switch is on its way, then "Starting on GitHub's
+    machine" once it's on, not "Waiting for a box" (the thread is drawn again when that changes).
+    The boxes' line says "No box online: switching to GitHub's machines", then "…: GitHub's
+    machines take tasks", and Setup's "Needs a look" says who takes an offline box's tasks
+    (Shipify switching them, GitHub's machines, or your other boxes). The alert says "workpi is
+    offline." with the same, never "Runs wait … up to 24 hours".
+  - **Box setup 25:** on GitHub's machine, the sandbox check's walk of the whole disk took 96–118
+    s of each backup run, reading the disk cold, one file at a time. The layer read the disk's
+    folders many at once first: 65 s in the next backup run. Setup 26 removes the walk (ADR 0084,
+    under Added).
+  - **The switch asked for once, and said once each way (ADR 0084):** the watch's ask counts for
+    the door's 10 minutes, so your words a moment after it ring nothing again (on 28 November they
+    rang it 40 s later: two more short jobs); a box back forgets the ask, so the next outage's
+    words ring it at once. The alert starts the switch's job before its own reply, and leaves the
+    box's line ("workpi is offline…", "workpi is back online.") to the job's message: one message
+    each way, not two 30 s apart. If the job can't be started, the alert says the box's line.
+- **A feature's PR is never read as a big change's doc (task #851).** On #841, the agent asked for
+  two playground features' PRs as `part-of`, because their change doc was in them. Shipify read
+  each one as a big change's doc, so each merge started a `go` run that had nothing to build: two
+  more replies ("Nothing is left to build") and about half an hour of a box's slot each, with its
+  stay. Only a big change has a doc PR before its build: a `part-of` PR in the `tweak` or `feature`
+  lane is now the change itself, so it closes its task and its merge only deploys. The prompt's
+  `kind` line says which is which.
+- **Your words from a chat, seconds after Shipify closed the task, carry it on (task #851).** Words
+  within a minute of a close counted as said with it, as GitHub's "Close with comment" is. A chat
+  has no "Close with comment": on #841, its sub-tasks closed it 5 s before your next message, the
+  run for that message did nothing, and the watch started one for it 14 minutes later. Now only
+  your words on GitHub, and a chat's `close`, go with a close; a chat's other words reopen the task
+  and get their answer at once.
+- **A tap on an app's alert reaches a page that's open already (ts-worker and ts-static 1.4.2,
+  task #860, a part of #859).** A tap only brought forward the window open on the alert's page. On
+  a computer that tab is often in front already, so a tap on the playground's test alert showed
+  nothing. Now the `notify` option's `sw.js` also tells that page of the tap, and the page acts on
+  it with `notify.onTap(({ tag, url }) => …)`, on a phone and on the web. A button does what it
+  did, and calls no `onTap`. `ship upgrade` brings it to an app with the option; the app's
+  `AGENTS.md` ("Notifications") says how to use it.
+- **An app's notification taps do what they say (ts-worker and ts-static 1.4.1, task #848).** Three
+  fixes in the `notify` option's `sw.js`, each with a test: a tap on a notification a page showed
+  itself, with no page named, opens the service worker's scope, not `/undefined`; a tap brings the
+  window already open on its page to the front when that window's address has a `#hash`, instead
+  of opening a second one; and **Snooze** sets the alert again under a tag of its own
+  (`<tag>:snooze`), so a repeating alert keeps its days instead of becoming a one-off.
+  `ship upgrade` brings it to an app with the option; nothing else changes.
+- **A slot whose runner stops hearing from GitHub starts again (box setup 22).** After a power cut,
+  workpi's three runners went quiet at once, at about 08:30, while the Pi, its disk, its network and
+  Tailscale all kept working (the Pi's own logs: no disk, USB or network error, and the time server
+  reached throughout). The runners hung without a word and never reconnected, so the box sat
+  offline until a power cycle. Now `shipify-slots-check.timer` looks every 5 minutes and restarts a
+  slot whose runner has received nothing for 10 minutes, when it runs no job and has been up 10
+  minutes; a healthy one hears from GitHub about once a minute. Its restarts are in
+  `journalctl -u shipify-slots-check`. A box applies setup 22 by itself.
+- **The update restart is `shipify-restart`, never a slot's name (box setup 22).** Setup 21 named
+  its units `shipify-box-restart`, and `shipify-box-*` means a slot everywhere: box health showed
+  "services: not running: shipify-box-restart inactive" (it runs only from 04:30), and
+  `box remove --purge` found it "still here". Setup 22 moves it to `shipify-restart`, box health
+  passes setup 21's over until a box has it, and `box remove` keeps the restart with the
+  machine's own updates.
+- **A run lost to a box restart starts again once, by itself (task #853).** A power cut, or a box
+  or slot restart, left its task Stopped until you said `continue`. Now the watch starts it once
+  more, as it does for words no run answered (task #786): one comment of the door App's on the
+  task ("This task's run stopped before it finished …, so Shipify started it once more."), whose
+  run carries on as your `continue` would (its reason is `restart`; its status says `again`). A
+  repeat's own job runs again as it was (a check its script); what the lost run left half-done
+  outside is reported, never done again; a run that replied before the box went down isn't
+  started again. Only when that run ends early too, or none starts in 10 minutes, is the task
+  Stopped: the same comment says so (an edit starts no run), with the alert on the status task as
+  before.
+- **A memory kill stops one process, never its slot (box setup 23).** When memory ran out, the
+  kernel killed one process (an agent, a test), and systemd's default then stopped the whole slot,
+  with its runner and its run. Each slot now has `OOMPolicy=continue` (one drop-in,
+  `/etc/systemd/system/shipify-box-.service.d/50-oom.conf`), so the run carries on and says what
+  broke. A daemon-reload takes it, with no slot restarted: a box applies setup 23 by itself, and
+  `box remove` takes it off.
+
+### Changed
+
+- **Ten weekly lessons in their skills (task #576).** `systematic-debugging`: a page a service
+  worker serves from its cache, a client certificate over HTTP/3, a rule for one host before a
+  zone-wide switch, a failing test the change didn't touch run on `main` first, and the traces a
+  run without admin rights can read. `verification-before-completion`: read the PR's footer before
+  you say what its merge does, and run the core's rule tests after a change in the core.
+  `plug-ins`: no plug-in name as a plain word in the core. `codebase-design`: measure what's built
+  before you add. `security-and-hardening`: today's release schedule before you name a version.
+  Each has a case in its `scenarios.md`. Skill text only: no version change.
+- **The box guide says what a new router or place needs (task #854).** "Using it anywhere" now
+  says why nothing on a box depends on your network (DHCP, a firewall by Tailscale's interface, an
+  agents' wall over every private range), so Ethernet needs nothing; that Wi-Fi needs the new
+  network added first (`sudo netplan try`), and a sign-in page doesn't work; how it comes back
+  after a move; that `--lan-ssh` keeps the old range; and that your phone's and laptop's Tailscale
+  keys expire even when the box's doesn't. Docs only.
+- **A Pi's radios off while the box doesn't use them (task #889; box setup 27).** A Pi box now
+  turns its Bluetooth off (no box uses it), and its Wi-Fi too while no Wi-Fi link is up and no
+  Wi-Fi network is set in netplan's files (a box on a cable). The Pi's firmware turns them off from
+  the next restart (`dtoverlay=disable-bt` and `disable-wifi`, in Shipify's lines at the end of
+  `/boot/firmware/config.txt`), so their drivers don't load. Less draws power (about 0.2 W, an
+  estimate) and nothing reaches the box over the air. A Wi-Fi network set later turns Wi-Fi back
+  on at the setup's next run. config.txt changes only when it differs, through a copy renamed over
+  it, so a power cut never leaves half a file. A box that isn't a Pi, a box in Docker and this PC
+  without `--manage` change nothing.
+  - **Boxes:** each Pi applies setup 27 by itself (its own update), and its radios go off at its
+    next restart (an update's, from 04:30, or a power cut). Nothing to do. To move a Pi that was on
+    a cable to Wi-Fi: add the network, run its setup again, restart it, then take the cable out
+    (`docs/box-setup.md`, "Using it anywhere").
+
 ## [0.1.28] - 2026-11-22
 
 ### Changed

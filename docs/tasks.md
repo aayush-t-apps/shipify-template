@@ -60,13 +60,15 @@ anything that isn't a reply to one of its messages becomes a new task, titled fr
 ## What happens: one run, one reply
 
 Each time there's something new on a task (your comment, an edit, a repeat's time), one **run**
-picks it up on a box. A run has five steps:
+picks it up on a box, or on GitHub's machine while no box is online (ADR 0083,
+[box-setup.md](box-setup.md#when-no-box-is-online-githubs-machines)): the same steps, with no stay
+and no containers there. A run has five steps:
 
 | Step | Runs as | Does |
 |---|---|---|
 | **task** | the box | reads the task once (its issue, comments and status), and names the account it works on, so plan's keys are for it ([Any account](#any-account)) |
-| **plan** | the box | carries on from that read: puts 👀 on your new words, reads fixed words and the intent, and decides whether the agent is needed |
-| **think** | the agent's own Linux user | only when needed: the agent reads and suggests, and writes its result. On a project it changes files and commits in its own clone |
+| **plan** | the box | carries on from that read: reads fixed words and the intent, and decides whether the agent is needed. With no agent, it puts 👀 on your new words |
+| **think** | the agent's own Linux user | only when needed: the box puts 👀 on your new words and "Working on it." on the task as it gets the agent ready (ADR 0081); the agent reads and suggests, and writes its result. On a project it changes files and commits in its own clone |
 | **decide** | the box | keeps what the task allows from the result, and names the one repo to write and the one tool to act with |
 | **apply** | the box | makes every change: the reply, the push and PR, notes, the repeat, approved tool calls. Then it tells the door |
 
@@ -153,7 +155,9 @@ can't have.
 - **When:** after every answer to your words (ADR 0060), whatever the run did: an answer, a
   question, a PR it opened or updated, a list for your `yes`; on a task your words reopened too
   (after its PR merged, or its app went live). Not when its answer started another run (a work
-  run, the GitHub job) or closed the task, nor after a repeat, a due run or a check.
+  run, the GitHub job) or closed the task, nor after a repeat, a due run or a check. Nor on
+  GitHub's machine (ADR 0083): your next words start a new run, which picks up from the branch and
+  the handoff.
 - **On a project:** the stay carries on in the run's clone, the same session, and makes a change
   you ask for itself (ADR 0076): it commits, the box checks it, and the stay's own job pushes it
   and opens or updates the PR. No new run starts, and nothing is thought again. Only a talk run,
@@ -215,7 +219,7 @@ reads every word and the handoff.
   chat shows ✓✓).
 - **The label:** `working`, then `needs you`, `answered` or `failed`. `deploying` while a merged
   PR goes live; `stuck` (shown as Stopped) when a run ended before it finished, or no run answered
-  your words, even the one the watch started for them once more: say `continue`.
+  your words, both even after the watch started a run once more: say `continue`.
 - **The status comment** at the top: the state, the model, the PRs, what's waiting, and the last
   runs. Only a run edits it; if anyone else does, it's ignored and rebuilt from the task.
 
@@ -592,10 +596,11 @@ A **repeat** is a task with a time. One you want to keep and review as a file is
   hand (its newest commit not a run's, and no PR of Shipify's open from it) stays. A repo on
   another of your accounts isn't reached: close its PRs there yourself. The status task's
   **Recent** says what each clean-up did.
-- **A closed task comes back** when you write on it, from any chat (a minute or more after it
-  closed): the run it starts reopens it first, so it's open and working while the agent reads your
-  words, and the web chat says "Starting…" until then. A lone thanks leaves it closed, with a 👍.
-  `reopen` alone opens it with no agent, ready for your next words.
+- **A closed task comes back** when you write on it: from a chat at any time after it closed (a
+  chat's `close` aside), and on GitHub a minute or more after (sooner, your words are its "Close
+  with comment"). The run it starts reopens it first, so it's open and working while the agent
+  reads your words, and the web chat says "Starting…" until then. A lone thanks leaves it closed,
+  with a 👍. `reopen` alone opens it with no agent, ready for your next words.
 - **An edit of the task's text** counts as new words.
 - **Notebook pages and the status task** start nothing.
 
@@ -613,6 +618,9 @@ as a feature".
 - **Why a feature is one PR:** the agent's time is cheap and your review isn't. One PR is one
   review.
 - **A new app** is always big: its plan is the doc.
+- **Only a big change has a doc PR.** A tweak's or a feature's PR is the change itself, its change
+  doc in it: the box opens it as `closes` even when the agent asked for `part-of`, so its merge only
+  deploys (task #851).
 - **A doc PR's merge builds it** (ADR 0080): the doc's PR says "Closes" and "Merging this accepts it
   and starts its build". The merge closes the task, and its close run opens it again and builds,
   from `main` (a fresh clone), with no `go`: the build's reply comes next, and `stop` stops it.
@@ -636,7 +644,7 @@ order, so Shipify stores nothing, and GitHub's app shows the tree and its progre
 |---|---|
 | one change across repos: `shipify:` a new field → `links:` uses it | a tweak or a fix |
 | an ADR's build plan, each step a short PR | parts in one repo that don't build alone |
-| the same job on many projects, in parallel | a question, research, a check |
+| the same job on many projects, in parallel | a question, research, a check (unless joined, below) |
 | find out first (a spike's doc), then build | unclear work: ask first |
 | a job too big for one run, in safe steps | repeats, errands, reminders |
 
@@ -692,6 +700,53 @@ order, so Shipify stores nothing, and GitHub's app shows the tree and its progre
 - **The parent closed:** no part starts. Its open parts stay open, for you to close or keep.
 - **In the web chat** ([channels.md](channels.md)): a bar and "2/4" on the task, its parts folded
   under it, a grey **Waiting** state, and a **Plan card** with Start, Start all ready and Stop.
+
+### Joined: one result from many parts
+
+A split can be **joined** (ADR 0085): for wide work that divides cleanly, such as parts that
+change different files of one repo, or a question with several angles. You say Yes once and
+review once.
+
+1. **Split.** The run's `split` comes with `"join": true`. The list has one line more: "Joined:
+   the parts run at the same time, then one PR (or one answer) from all of them." The box lists
+   it only when it keeps the rules: it's the task's only split; no part has `after`; a part that
+   changes code names this task's repo, and its brief names the files it may change; a part with
+   no code says "answer only". Else the reply says which rule it broke.
+2. **Start.** Your `yes` opens the parts (first line `Part of #12, joined`) and starts them all,
+   each on a free slot of any box, or on GitHub's machines when no box is online. "When the last
+   one closes, a join run here makes one PR or one answer from them." The same-repo rule doesn't
+   apply: every part starts from the same `main`.
+3. **Each part ends** with its branch or its answer, and closes in its own run, as completed. A
+   part that asks for a PR gets its branch pushed ("Its branch `task/13-…` is ready for the join on
+   #12."), with no PR, no full checks and no catch-up with `main`: its run ran the tests its change
+   touches and the quick checks. A part with no commits says so. An "answer only" part closes with
+   its answer at once, not a quiet day later. A push GitHub refuses leaves the part open, and its
+   reply says why.
+4. **The join.** After each close, the box reads the parts again, and when every one has closed,
+   it starts a run on the task: once, as a second start finds the join started. That run gets
+   `## Parts to join`: each part's brief, and its last reply (its branch's line, or its answer, the
+   first 3,000 characters), or "dropped". Its agent checks each part against its brief, merges the
+   branches into the task's branch and resolves the conflicts as one change, runs the tests they
+   touch and the quick checks, and asks for **one PR** (`closes`), or writes **one answer**. The box
+   then runs the full checks once and opens the PR, as for any run. The join frees its slot after
+   its answer: it doesn't stay.
+
+- **A part that fails or asks you** is `needs you` on its own thread, and the join waits. Answer
+  there, or close it as not planned to go on without it.
+- **A dropped part** (closed as not planned) is left out, and the join's reply names it. Every part
+  dropped: nothing joins, and the task closes with them.
+- **`stop`** on the task while its parts run (or once they've all closed): they finish, and the
+  join waits for your `go`: "Every part is closed. You said `stop`, so the join waits: say `go` to
+  join them." Parts it couldn't read are said too: "Say `go` to try again."
+- **A part that ends with a list for your yes** (calls, notes) closes at the due run's next look
+  after your answer, and the join goes on.
+- **A part's workflow change** is held out of its push, not listed: the join makes it again, and
+  lists it for your yes.
+- **Your words on the task while its parts run** get a run as on any task; it doesn't join early.
+- **More parts than free slots:** GitHub's queue holds them. A second box gives more at once
+  ([box-setup.md](box-setup.md)).
+- **Inside one run**, the agent's own helpers already work in parallel ([agents.md](agents.md)):
+  cheaper, and the better fit for reading, research and reviews that fit one run's clock.
 
 **A task first** (`first`, ADR 0075): when `main`'s code must change before this task can go on
 (the box runs `main`'s code), a run proposes the fix as one task, its brief 600 characters at most.
@@ -930,7 +985,8 @@ new branch, since a merge ends its branch.
 ## Run details
 
 Every reply ends with a folded **Run details** block:
-- the run's link, the box and the step times;
+- the run's link, the box and the step times ("workpi (slot 2)", or "GitHub's machine (backup)"
+  while no box is online, ADR 0083);
 - the agent, its model and effort (marked Auto when they were);
 - tokens, turns, the tools it called and any calls it was refused; the cost when the agent knows it;
 - your plan's 5-hour and weekly use (Claude Code).
@@ -952,9 +1008,13 @@ a `failed` reply that says what happened, with its real cause, and the one thing
 - **A run that broke before it could answer:** the job says so on the task with the task as it is
   now, naming the step that broke: one of Shipify's, with its error ("The run's plan step failed:
   …"), or one of the workflow's own ("The run's “A read-only token for plan…” step failed").
-- **If it can't even do that** (GitHub down, the box restarted mid-run), the watch finds the task
-  still working and marks it **Stopped** (the label `stuck`), alerting you once; nothing starts it
-  again but your `continue`, which carries it on from where it got to (ADR 0040).
+- **If it can't even do that** (a power cut, the box or its slot restarted mid-run), the watch
+  finds the task still working and starts it once more by itself (task #853), with one comment of
+  the door App's on the task ("This task's run stopped before it finished (the box restarted, or
+  the run broke off), so Shipify started it once more."). That run carries on as your `continue`
+  would. Only when it ends early too, or none starts in 10 minutes, is the task marked
+  **Stopped** (the label `stuck`): the same comment says so, with one alert; then only your
+  `continue` carries it on from where it got to (ADR 0040).
 - **Your words with no reply** after 10 minutes, and no run going for them, are your ask, late:
   the watch starts their run once more by itself (task #786), with one comment of the door App's
   on the task ("No run answered your words here for 10 minutes, so Shipify started one for them
@@ -990,7 +1050,7 @@ watch):
 | `chat-rendering` | the chat refused a reply as Shipify made it: Shipify's bug, in the chat's own words | read the reply on GitHub |
 | `files-unsent` | some of a reply's files didn't send to the chat | open them on the reply on GitHub |
 | `files-unkept` | the web chat's store didn't keep some of a guest's run's files, which have no backup (ADR 0071) | ask again: the run makes them again |
-| `stopped` | the task's run stopped before it finished | `continue` (it carries on from where it got to), or close it |
+| `stopped` | the task's run stopped before it finished, and so did the one the watch started once more (or none started) | `continue` (it carries on from where it got to), or close it |
 | `words-unanswered` | no run replied to your words, nor to the one the watch started for them once more (none started, or one broke before it could say so) | `continue` |
 | `form-wrong` | a form has a wrong answer | edit the issue |
 | `no-such-task` | a chat message names a task that doesn't exist | reply to one of the bot's messages, or use the right number |

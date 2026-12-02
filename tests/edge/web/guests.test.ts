@@ -409,6 +409,22 @@ describe("you and two guests: no one sees another's", () => {
     };
     expect(l.boxes).toEqual([{ name: "", online: true, slots: 0, busy: 0 }]);
     expect(l.tasks[0]?.labels).toBeUndefined();
+    // No box online, GitHub's machines on (ADR 0083): still "Starting…", and no word of the backup.
+    clearCaches();
+    clearSeen();
+    t.f.w.runners = t.f.w.runners.map((r) => ({ ...r, status: "offline" }));
+    const waits = (await (await t.call("/guest/api/list", {}, asAna())).json()) as {
+      boxes: unknown[];
+    };
+    expect(waits.boxes).toEqual([{ name: "", online: false, slots: 0, busy: 0 }]);
+    clearCaches();
+    t.f.w.variables.SHIPIFY_BACKUP = "github";
+    const away = (await (await t.call("/guest/api/list", {}, asAna())).json()) as {
+      boxes: unknown[];
+      backup?: string;
+    };
+    expect(away.boxes).toEqual([{ name: "", online: true, slots: 0, busy: 0 }]);
+    expect(away.backup).toBeUndefined();
   });
 
   it("a guest's window gets no run details: your box, your plan's use, the run's link", async () => {

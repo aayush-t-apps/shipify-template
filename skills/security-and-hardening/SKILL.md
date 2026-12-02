@@ -145,6 +145,8 @@ Pattern: [Secrets management](references/hardening-patterns.md#secrets-managemen
 3. **Run the native audit against the committed lockfile before every release.** Triage critical/high by **reachability** (runtime, build, test, deploy paths) and fix availability. Never apply forced remediation (`npm audit fix --force` or equivalent) automatically, since forced fixes may cross declared dependency ranges; preview, read changelogs, test each upgrade. Document every deferral with a reason and a review date.
 4. **Audits only match known advisories.** They do not catch a newly malicious or typosquatted package (`cross-env` vs `crossenv`). Review new dependencies, lockfile diffs, and script-policy changes together: ownership, maintenance, release age, provenance, transitive graph. Verify registry signatures where supported (`npm audit signatures`, `pnpm audit signatures`) and treat their absence as a signal to investigate, not automatic proof of compromise (A06, LLM03).
 
+5. **Check today's schedule before you name a version.** Before you name a runtime or tool version to move to, read its upstream release schedule as of today and what the new major removed (a bundled tool). Don't repeat an older plan's target.
+
 Triage decision tree: [Dependency audit triage](references/hardening-patterns.md#dependency-audit-triage).
 
 ### Personal data and privacy

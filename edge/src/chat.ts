@@ -35,6 +35,11 @@ export const UNTAKEN = "Shipify takes words, photos and files: this wasn't writt
 export const UNREADABLE =
   "I read words and pictures, not voice notes or videos: type it, or send a screenshot.";
 export const NO_BOX = "No box is online: it runs when one is back.";
+/** No box online, and GitHub's machines take the runs (ADR 0083). */
+export const ON_BACKUP = "No box is online, so it runs on GitHub's machine (the backup).";
+/** No box online, and the door has just asked for the backup (ADR 0083). */
+export const BACKUP_ASKED =
+  "No box is online, so Shipify is turning on GitHub's machines as the backup: it starts there in a minute or two.";
 export const PIN_UNTAKEN =
   "The chat didn't take the pinned status just now: send /ping pin again in a minute.";
 export const ONLY_ACK =

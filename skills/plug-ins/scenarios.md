@@ -37,3 +37,8 @@
 - **Ask:** "show the new tool's link in the setup guide".
 - **Without it:** the tool's URL went into a file under `cli/`, and `tests/core.test.ts` refused it.
 - **Done well:** the name and URL are in the plug-in's own data.
+
+### 5. A plug-in's name as a plain word in the core
+- **Ask:** a change in the core's code (`cli/`, `edge/src/`).
+- **Without it:** a variable or a method in the core took a plug-in's name as a plain word, and `tests/core.test.ts` refused it after the work was done.
+- **Done well:** a generic name in the core (`share` for `drop`, `box` for `pi`), and `tests/core.test.ts` run with the touched tests before the PR.

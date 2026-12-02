@@ -200,15 +200,16 @@ workers.dev name with it.
    ([door.md](door.md#the-status-page)). Run it again any time: Enter keeps the saved values.
 5. **The web chat,** if you want it, after the status page: `pnpm ship add webchat --yes`. A chat
    window at the edge's `/admin/chat/`, behind the same sign-in
-   ([channels.md](channels.md#the-web-chat)). Its **Turn on notifications** step makes the key
-   they're signed with; then on each phone or PC, in the chat, **Setup → Notifications on this
+   ([channels.md](channels.md#the-web-chat)). Its notifications need no key from you (notify
+   makes and keeps it); on each phone or PC, in the chat, **Setup → Notifications on this
    device** (on an iPhone, from the Home Screen app: [channels.md](channels.md#notifications)).
 
 - **Its secrets** live only on the Worker, put there from this PC with your deploy token: the door
   App's key, and each channel's ([settings.md](settings.md)).
 - **Its deploy** is `ci.yml`'s edge job, with shipify's `CF_DEPLOY_TOKEN` and
-  `CLOUDFLARE_ACCOUNT_ID` (`door setup` sets both, from your credentials file). A deploy never
-  sends or deletes the Worker's secrets.
+  `CLOUDFLARE_ACCOUNT_ID` (`door setup` sets both, from your credentials file). It deploys notify
+  (ADR 0082, the Worker `shipify-notify`, with no secret and no address of its own) first, then the
+  edge, which binds to it. A deploy never sends or deletes the Worker's secrets.
 
 ## Boxes
 
@@ -236,9 +237,9 @@ pnpm ship remove <name> --yes  # undoes it
   and two Access service tokens, as shipify secrets. It needs Drop live first.
 - **Telegram** (`telegram`): [channels.md](channels.md). Its keys are Worker secrets. It needs the
   door App first.
-- **The web chat** (`webchat`): [channels.md](channels.md#the-web-chat). No keys of its own to
-  paste: its notifications' key (`WEB_PUSH_KEY`) is made on this PC and put on the Worker. It needs
-  the status page first.
+- **The web chat** (`webchat`): [channels.md](channels.md#the-web-chat). No keys of its own:
+  notify (ADR 0082), which CI deploys with the edge, makes its notifications' key and keeps it. It
+  needs the status page first.
 - **OpenRouter** (`openrouter`, a gateway): pi's and OpenCode's models
   ([agents.md](agents.md#gateways)). Make a key at openrouter.ai/settings/keys → Create key, give
   it a credit limit there, and paste it when asked. Its key is a shipify secret, checked with
@@ -270,7 +271,6 @@ Replace a GitHub secret with `gh secret set <NAME> -R <you>/<repo>`, pasting at 
 | `SHIPIFY_DOOR_APP_KEY` | the door App | the edge's Worker | doesn't | the App's page → Private keys → Generate, then `pnpm ship door setup --new --yes`; delete the old key |
 | `TELEGRAM_TOKEN` | the bot on Telegram | the edge's Worker; the credentials file | until revoked | @BotFather → `/revoke`, then `pnpm ship add telegram --new --yes` |
 | `TELEGRAM_SECRET` | proving a call came from Telegram | the edge's Worker; the credentials file | never | `pnpm ship add telegram --new --yes` makes a new one |
-| `WEB_PUSH_KEY` | signing the web chat's notifications | the edge's Worker | never | `pnpm ship add webchat --new --yes` makes a new one |
 | `shipify-deploy` (Cloudflare) | deploys | the credentials file (`CF_DEPLOY_TOKEN`); shipify secret `CF_DEPLOY_TOKEN` (the edge's deploy, a merged plan's keys); each app's `CLOUDFLARE_API_TOKEN` | see Cloudflare → API Tokens | `pnpm ship setup apps --new` (the credentials file and shipify), then `gh secret set` it as each app's `CLOUDFLARE_API_TOKEN` |
 | `SHIPIFY_NOTION_READ`, `SHIPIFY_NOTION_WRITE` | Notion: read; the changes you approved | shipify secrets; the credentials file | no date | refresh it on the integration's page, then `pnpm ship add notion --new --yes` |
 | `SHIPIFY_DROP_READ_ID`, `SHIPIFY_DROP_READ_SECRET`, `SHIPIFY_DROP_WRITE_ID`, `SHIPIFY_DROP_WRITE_SECRET` (and `SHIPIFY_DROP_URL`) | Drop: read; the changes you approved (Access service tokens) | shipify secrets; the credentials file | the duration you gave it (none: non-expiring) | a new service token, in the `/api` app's Service Auth policy, then `pnpm ship add drop --new --yes`; delete the old token |
@@ -292,9 +292,11 @@ project's secrets: [configuration.md](configuration.md#an-apps-repo).
   makes, and apps that keep data; R2 asks for a card on the Cloudflare account once; nothing is
   charged inside its free limits, 10 GB shared with Drop); Zone → Workers Routes Edit on your
   domain's zone. Durable Objects need nothing more: Workers Scripts Edit covers them.
-- **A billing alert,** once, if you want one: in Cloudflare's dashboard (Manage Account → Billing →
-  Notifications), so you hear if R2 ever passes its free 10 GB (then $0.015 per GB a month). The
-  weekly clean-up keeps the web chat's files to open work and the last month's (ADR 0069).
+- **Nothing to watch for cost:** on the free Workers plan, a Worker, KV, D1 or a Durable Object past
+  its daily limit fails until 00:00 UTC, and nothing is billed. R2 is the one meter that bills past
+  its free tier (10 GB, shared with apps that keep files; then $0.015 per GB a month). The weekly
+  clean-up keeps the web chat's files to open work and the last month's (ADR 0069). Cloudflare's
+  usage notifications need a paid plan, so Shipify asks you to set none.
 - **`CLOUDFLARE_ACCOUNT_ID`** isn't secret: it's one of your settings, a variable on shipify (ADR 0047).
 
 ### Variables on shipify

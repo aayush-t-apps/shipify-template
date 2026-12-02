@@ -1,7 +1,8 @@
 // @ts-check
 // Shipify chat: a split task's Plan card (ADR 0066), loaded the first time a task with parts opens.
 // Its parts in order under the thread's header, each with its state, project, PR and what it waits
-// for. It keeps nothing: the plan comes with the thread (one read at the edge, kept 60 s).
+// for, and a joined split's Join last (ADR 0085). It keeps nothing: the plan comes with the thread
+// (one read at the edge, kept 60 s).
 import { h, icon } from "./compose.js";
 
 /** What the page lends it (app.js `lazy`): its state and a few of its helpers. @type {any} */
@@ -30,7 +31,7 @@ export function init(a) {
  */
 export function plan(v, t) {
   const T = t.task;
-  const k = JSON.stringify([T.plan, T.started, T.open, t.writable]);
+  const k = JSON.stringify([T.plan, T.started, T.open, T.join, T.state, t.writable]);
   if (v.pk === k) return;
   v.pk = k;
   const was = v.box.querySelector(".plan");
@@ -57,6 +58,19 @@ export function plan(v, t) {
   const closed = l.filter((x) => x.state === "closed").length;
   const fill = h("i");
   fill.style.width = `${(100 * closed) / (l.length || 1)}%`;
+  // A joined split (ADR 0085): its join waits for every part, then shows the task's own state.
+  const js = T.open ? T.state : "closed";
+  const join =
+    T.join &&
+    h(
+      "li",
+      h(`i.mark.${closed < l.length ? "waiting" : js}`),
+      h(
+        "span.pt",
+        h("span", "Join"),
+        A.meta(closed < l.length ? "waits for every part" : WORD[js]),
+      ),
+    );
   const stop = (e) => confirm("Start no more parts? The ones that run finish.") && send("stop")(e);
   const acts = h(
     "p.links",
@@ -73,8 +87,9 @@ export function plan(v, t) {
       h("span.bar", fill),
       h("small", `${closed}/${l.length} closed`),
     ),
+    T.join && h("p.hint", "The parts run at the same time, then join into one PR or one answer."),
     acts.children.length > 0 && acts,
-    h("ol", l.map(part)),
+    h("ol", l.map(part), join),
   );
   if (was) was.replaceWith(d);
   else v.head.after(d);

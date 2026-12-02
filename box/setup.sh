@@ -83,6 +83,39 @@
 # minutes until 06:50, once no slot runs a task (a timer, shipify-box-restart), in place of
 # unattended-upgrades' restart at 04:30, which cut a task off whatever ran. Ubuntu 24.04 LTS is the
 # OS a new box gets: on a Pi 4, 26.04's start didn't come back reliably (docs/box-setup.md).
+# Setup 22: a slot whose runner stopped hearing from GitHub starts again: every 5 minutes, one that
+# has received nothing for 10 minutes, with no job running, restarts (shipify-slots-check). After a
+# power cut, workpi's runners hung silently with the Pi and its network fine, until a power cycle.
+# The restart's units are shipify-restart, never shipify-box-*, a slot's name everywhere: setup
+# 21's shipify-box-restart showed in box health as a slot not running, and stopped box remove.
+# Setup 23: a memory kill stops one process, never its slot: OOMPolicy=continue on each slot (a
+# drop-in for shipify-box-*, taken with no slot restarted), so the kernel's OOM killer no longer
+# takes a slot's runner and its run down with the process it picks.
+# Setup 24 (ADR 0083): the setup is in three layers: base (packages, Node, the OS's own settings),
+# sandbox (the agents' users, the look server's user, the sudo rule, the network wall and the
+# check) and box (the runners and their services, the lab, its own updates, --manage). A box runs
+# them all, as before. On GitHub's machine, for one backup run while no box is online,
+# SHIPIFY_LAYER=node installs the base layer's Node and pnpm alone, and SHIPIFY_LAYER=sandbox runs
+# the sandbox layer alone: one slot, the job's own user as the runner. There it also closes what
+# GitHub's image leaves open to every user (/opt, /usr/share, /usr/local/bin…), so no agent changes
+# what the job runs after it, and proves it. The agents' network wall also refuses Azure's host
+# address, 168.63.129.16 (its DNS stays open), and the check also proves that no agent uses sudo or
+# is in a group that gives the machine (docker, adm…).
+# Setup 25: on GitHub's machine only, the sandbox check reads the disk's folders many at once before
+# its walk of the disk, which took about a minute and a half of each backup run (task #868). A box
+# runs nothing new.
+# Setup 26 (ADR 0084): on GitHub's machine, the agents and the look server see the disk read-only,
+# but for their home, /tmp and /var/tmp, through the view (/etc/shipify/view), which the sandbox
+# layer writes and the CLI starts them through. The walk that closed every file open to every user,
+# and setup 25's read before it, are gone: about a minute of each backup run. On every machine, the
+# check also proves that no agent nor the look server can change /opt, the tools, /usr/local/bin or
+# git's templates, that each agent can write its own folder and /tmp, and that none is in the disk
+# group. A box changes nothing else.
+# Setup 27: a Pi's radios off while the box doesn't use them: its Bluetooth always (no box uses it),
+# and its Wi-Fi while no Wi-Fi link is up and no Wi-Fi network is set (a box on a cable). The Pi's
+# firmware turns them off from the next restart (disable-bt and disable-wifi, in Shipify's lines at
+# the end of /boot/firmware/config.txt), so less draws power and nothing reaches the box over the
+# air. Any other machine changes nothing.
 # Running it again updates Node to the newest 26.x, and adds or removes slots to match
 # RUNNER_SLOTS.
 # SSH takes keys only, never passwords, once the account running this has a key; with
@@ -101,7 +134,7 @@ set -euo pipefail
 # What this script gives a box. Bump it when a change here should reach boxes already set up:
 # `ship doctor` (and so the weekly clean-up, on the status issue) names a box set up by an older
 # one, and running `ship box add` again brings it up to date (ADR 0017).
-SETUP_VERSION=21
+SETUP_VERSION=27
 
 [ "$(id -u)" = 0 ] || { echo "Run it with sudo."; exit 1; }
 export NPM_CONFIG_UPDATE_NOTIFIER=false
@@ -110,7 +143,22 @@ ENV_FILE=${1:-}
 PREP=${2:-}
 UNIT_FILE=${3:-}
 UPDATE_FILE=${4:-}
-if [ -z "$IMAGE" ]; then
+# The layers (setup 24, ADR 0083). On GitHub's machine (task.yml's backup run, and CI's check of
+# it), one part alone: LAYER=node, the base layer's Node and pnpm, for the job and its agent; or
+# ALONE, the sandbox layer alone. That machine is the job's alone, and GitHub deletes it after the
+# job: it takes no settings file, has one slot, and its runner is the user that ran sudo.
+LAYER=${SHIPIFY_LAYER:-}
+ALONE=""
+case "$LAYER" in
+  "" | node) ;;
+  sandbox) ALONE=1 ;;
+  *) echo "SHIPIFY_LAYER is node or sandbox, or not set for every layer, not ${LAYER}."; exit 1 ;;
+esac
+# Left while the sandbox isn't proved (setup 14): no task's agent starts until a setup passes the
+# check (lib/sandbox.ts). The sandbox layer alone writes it as it starts, so a layer cut off half
+# way leaves it too.
+SANDBOX_OPEN=/etc/shipify/sandbox-open
+if [ -z "$IMAGE$LAYER" ]; then
   [ -n "$ENV_FILE" ] || { echo "Usage: setup.sh <settings> [<prep>] [<unit>] (pnpm ship box add runs it)."; exit 1; }
   set -a
   # shellcheck disable=SC1090
@@ -161,6 +209,46 @@ apt_update() {
   return 1
 }
 
+# Shipify's Node major (cli/lib/node-support.ts, which tests/node.test.ts holds this to):
+# nodejs.org's newest release of it, checked against its checksum. Node has no corepack from 25 on:
+# pnpm comes from npm, at the version Shipify's package.json pins, and runs the version each
+# project pins by itself. A new version of either is a PR that says so.
+NODE=26
+PNPM=12.6.0
+node_and_pnpm() {
+  local base file want b
+  say "Node $NODE (the newest $NODE.x) and pnpm $PNPM"
+  base=https://nodejs.org/dist/latest-v$NODE.x
+  file=$(curl -fsSL "$base/SHASUMS256.txt" | grep -oE "node-v$NODE\.[0-9.]+-linux-${ARCH}\.tar\.xz" | head -n 1)
+  want=${file#node-}
+  want=${want%%-linux-*}
+  if [ "$(node --version 2>/dev/null || true)" != "$want" ]; then
+    curl -fsSL -o "$WORK/$file" "$base/$file"
+    (cd "$WORK" && curl -fsSL "$base/SHASUMS256.txt" | grep " $file\$" | sha256sum -c -)
+    rm -rf /opt/node && mkdir -p /opt/node
+    tar -xJf "$WORK/$file" -C /opt/node --strip-components 1
+    rm -f "$WORK/$file"
+    for b in node npm npx; do ln -sf "/opt/node/bin/$b" "/usr/local/bin/$b"; done
+  fi
+  # From root's own folder, its download cache in it: npm runs pnpm's install script (which puts its
+  # binary in place) as root.
+  if [ "$(/opt/node/bin/pnpm --version 2>/dev/null || true)" != "$PNPM" ]; then
+    (cd "$WORK" && npm install -g --silent --no-audit --no-fund --cache "$WORK/npm" --prefix /opt/node "pnpm@$PNPM")
+  fi
+  for b in pnpm pnpx; do ln -sf "/opt/node/bin/$b" "/usr/local/bin/$b"; done
+}
+# On GitHub's machine (setup 24), the base layer's Node and pnpm alone: the job's steps and its
+# agent run them from /usr/local/bin, as on a box, in place of the image's own.
+if [ "$LAYER" = node ]; then
+  node_and_pnpm
+  echo "  $(node --version), pnpm $(pnpm --version)"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- the base layer (a box's alone)
+# GitHub's machine has its own image: Node and pnpm come from LAYER=node (above), and the rest of
+# this layer is the OS's own settings, which a machine that lives for one job doesn't need.
+if [ -z "$ALONE" ]; then
 if [ -z "$CONTAINER" ]; then
 say "System packages"
 # A run cut off mid-install (Ctrl-C, a lost session) leaves dpkg half done, and apt refuses until
@@ -216,31 +304,7 @@ fi
 rm -rf "$WORK/shellcheck-v$SHELLCHECK"
 rm -f "$WORK/$file"
 
-# Shipify's Node major (cli/lib/node-support.ts, which tests/node.test.ts holds this to):
-# nodejs.org's newest release of it, checked against its checksum. Node has no corepack from 25 on:
-# pnpm comes from npm, at the version Shipify's package.json pins, and runs the version each
-# project pins by itself. A new version of either is a PR that says so.
-NODE=26
-PNPM=12.6.0
-say "Node $NODE (the newest $NODE.x) and pnpm $PNPM"
-base=https://nodejs.org/dist/latest-v$NODE.x
-file=$(curl -fsSL "$base/SHASUMS256.txt" | grep -oE "node-v$NODE\.[0-9.]+-linux-${ARCH}\.tar\.xz" | head -n 1)
-want=${file#node-}
-want=${want%%-linux-*}
-if [ "$(node --version 2>/dev/null || true)" != "$want" ]; then
-  curl -fsSL -o "$WORK/$file" "$base/$file"
-  (cd "$WORK" && curl -fsSL "$base/SHASUMS256.txt" | grep " $file\$" | sha256sum -c -)
-  rm -rf /opt/node && mkdir -p /opt/node
-  tar -xJf "$WORK/$file" -C /opt/node --strip-components 1
-  rm -f "$WORK/$file"
-  for b in node npm npx; do ln -sf "/opt/node/bin/$b" "/usr/local/bin/$b"; done
-fi
-# From root's own folder, its download cache in it: npm runs pnpm's install script (which puts its
-# binary in place) as root.
-if [ "$(/opt/node/bin/pnpm --version 2>/dev/null || true)" != "$PNPM" ]; then
-  (cd "$WORK" && npm install -g --silent --no-audit --no-fund --cache "$WORK/npm" --prefix /opt/node "pnpm@$PNPM")
-fi
-for b in pnpm pnpx; do ln -sf "/opt/node/bin/$b" "/usr/local/bin/$b"; done
+node_and_pnpm
 # What setup 17 and before left: corepack's links (yarn's too) and the runner's corepack cache.
 rm -f /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
 rm -rf /home/shipify/.cache/node/corepack
@@ -282,6 +346,13 @@ exec systemctl reboot
 SH
 cmp -s "$WORK/restart.sh" "$RESTART_SH" || install -m 0755 "$WORK/restart.sh" "$RESTART_SH"
 if [ -d /run/systemd/system ]; then
+  # Setup 22: its units are shipify-restart, never shipify-box-*, which is a slot's name everywhere
+  # (box health, box remove, the box's own update). Setup 21's go.
+  if [ -e /etc/systemd/system/shipify-box-restart.timer ]; then
+    systemctl disable --now -q shipify-box-restart.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/shipify-box-restart.timer /etc/systemd/system/shipify-box-restart.service
+    systemctl daemon-reload
+  fi
   printf '%s\n' "# Written by Shipify box setup (docs/box-setup.md): the restart an update asks for." \
     "[Unit]" "Description=Shipify box: the restart an update asks for, once no slot runs a task" \
     "[Service]" "Type=oneshot" "ExecStart=$RESTART_SH" > "$WORK/restart.service"
@@ -289,10 +360,10 @@ if [ -d /run/systemd/system ]; then
     "[Unit]" "Description=Shipify box: the restart an update asks for, from 04:30" \
     "[Timer]" "OnCalendar=*-*-* 04:30/10:00" "OnCalendar=*-*-* 05,06:00/10:00" "[Install]" "WantedBy=timers.target" > "$WORK/restart.timer"
   changed=""
-  put_file "$WORK/restart.service" /etc/systemd/system/shipify-box-restart.service && changed=1
-  put_file "$WORK/restart.timer" /etc/systemd/system/shipify-box-restart.timer && changed=1
+  put_file "$WORK/restart.service" /etc/systemd/system/shipify-restart.service && changed=1
+  put_file "$WORK/restart.timer" /etc/systemd/system/shipify-restart.timer && changed=1
   [ -z "$changed" ] || systemctl daemon-reload
-  systemctl enable -q --now shipify-box-restart.timer
+  systemctl enable -q --now shipify-restart.timer
 fi
 echo "  on: security and normal updates every day; a restart one asks for from 04:30, once no slot runs a task (the updates waiting now come once the slots are registered)"
 
@@ -455,6 +526,64 @@ else
 fi
 fi
 
+# A Pi's radios off while the box doesn't use them (setup 27): its Bluetooth always, as no box uses
+# it, and its Wi-Fi while no Wi-Fi link is up and no Wi-Fi network is set in netplan's files (where
+# Ubuntu keeps NetworkManager's too): a box on a cable. Less draws power (about 0.2 W for both, an
+# estimate) and nothing reaches the box over the air. The Pi's firmware turns them off from the next
+# restart, so their drivers don't load: config.txt's disable-bt and disable-wifi, which it maps to a
+# Pi 5's own. Shipify's lines go last, between its two comments, and each run writes them again: a
+# Wi-Fi network set later turns Wi-Fi back on at the setup's next run, from the restart after it.
+# config.txt is changed only when it differs, through a copy renamed over it, so a power cut never
+# leaves half a file the Pi can't start from. Never a reason for the setup to fail. This PC keeps
+# its own, as it keeps its watchdog.
+# wifi_used: a Wi-Fi link is up, or a Wi-Fi network is set (netplan's files).
+wifi_used() {
+  local w
+  for w in /sys/class/net/*/wireless; do
+    [ "$(cat "${w%/wireless}/operstate" 2>/dev/null)" != up ] || return 0
+  done
+  grep -qsE '^[[:space:]]*wifis:' /etc/netplan/*.yaml /run/netplan/*.yaml /lib/netplan/*.yaml
+}
+if [ -z "$IMAGE$CONTAINER" ]; then
+say "A Pi's radios: off while the box doesn't use them"
+PI_CONFIG=/boot/firmware/config.txt
+PI_FROM="# Written by Shipify box setup (docs/box-setup.md, setup 27): the radios this box doesn't use, off."
+PI_TO="# Shipify box setup: end."
+model=$(tr -d '\0' 2>/dev/null </proc/device-tree/model || true)
+if [ "${SHIPIFY_HERE:-}" = 1 ] && [ "${SHIPIFY_MANAGE:-}" != 1 ]; then
+  echo "  skipped: this is the PC you set it up from (no --manage), so its radios stay as they are"
+elif [ "${model#Raspberry Pi}" = "$model" ] || [ ! -f "$PI_CONFIG" ]; then
+  echo "  skipped: only a Raspberry Pi's"
+else
+  if compgen -G "/sys/class/bluetooth/hci*" >/dev/null; then bt="off from the next restart"; else bt=off; fi
+  if wifi_used; then
+    off=disable-bt
+    if compgen -G "/sys/class/net/*/wireless" >/dev/null; then
+      wifi="on, as this box uses it"
+    else
+      wifi="on from the next restart, as a Wi-Fi network is set"
+    fi
+  else
+    off="disable-bt disable-wifi"
+    if compgen -G "/sys/class/net/*/wireless" >/dev/null; then wifi="off from the next restart"; else wifi=off; fi
+    wifi="$wifi, as this box is on a cable with no Wi-Fi network set"
+  fi
+  awk -v from="$PI_FROM" -v to="$PI_TO" '$0 == from { skip = 1 } !skip { print } $0 == to { skip = 0 }' \
+    "$PI_CONFIG" >"$WORK/config.txt"
+  { echo "$PI_FROM"; echo "[all]"; for o in $off; do echo "dtoverlay=$o"; done; echo "$PI_TO"; } >>"$WORK/config.txt"
+  if cmp -s "$WORK/config.txt" "$PI_CONFIG" || {
+    cp "$WORK/config.txt" "$PI_CONFIG.shipify" && sync -f "$PI_CONFIG.shipify" &&
+      mv "$PI_CONFIG.shipify" "$PI_CONFIG" && sync -f "$PI_CONFIG"
+  }; then
+    echo "  Bluetooth: $bt"
+    echo "  Wi-Fi: $wifi"
+  else
+    rm -f "$PI_CONFIG.shipify"
+    echo "  skipped: $PI_CONFIG wasn't written (above); the box works as before, and the setup's next run tries again"
+  fi
+fi
+fi
+
 if [ -z "$CONTAINER" ]; then
 say "What the stacks need"
 if [ -n "$PREP" ] && [ -f "$PREP" ]; then
@@ -500,15 +629,48 @@ elif [ -d /etc/ssh/sshd_config.d ] && [ -x "$SSHD" ]; then
     echo "  skipped: sshd didn't accept the change, so SSH is as it was"
   fi
 fi
+fi # the base layer
 
-say "The user that runs tasks (no sudo)"
-id shipify >/dev/null 2>&1 || useradd --create-home --shell /bin/bash shipify
+# ---------------------------------------------------------------- the sandbox layer (every machine)
+# The runner's user (setup 24: a value): shipify on a box, made here; on GitHub's machine, the
+# job's own user (GitHub's), which ran this with sudo. Its group is the one the runner reads each
+# run's out/ folder through.
+if [ -n "$ALONE" ]; then
+  RUNNER_USER=${SUDO_USER:-}
+  case "$RUNNER_USER" in "" | root) echo "The sandbox layer alone runs with sudo from the job's own user."; exit 1 ;; esac
+  say "The job's user, $RUNNER_USER: its home its own"
+  # Fail closed: from now until the check passes, no agent starts here.
+  install -d -m 0755 /etc/shipify
+  echo "the sandbox layer hasn't passed its check" > "$SANDBOX_OPEN"
+  chmod 644 "$SANDBOX_OPEN"
+else
+  RUNNER_USER=shipify
+  say "The user that runs tasks (no sudo)"
+  id shipify >/dev/null 2>&1 || useradd --create-home --shell /bin/bash shipify
+fi
+RUNNER_GROUP=$(id -gn "$RUNNER_USER")
+RUNNER_USER_HOME=$(getent passwd "$RUNNER_USER" | cut -d: -f6)
+case "$RUNNER_USER_HOME" in /?*) ;; *) echo "$RUNNER_USER has no home of its own (${RUNNER_USER_HOME:-none})."; exit 1 ;; esac
 # Setup 5: the runner's home is its own. Its runners, their jobs' folders (_work), its logins and
-# caches are there, and no other user, an agent's included, can read them.
-chmod 0700 /home/shipify
+# caches are there, and no other user, an agent's included, can read them. On GitHub's machine
+# (setup 24), the job's workspace and temp folder are in it too.
+chmod 0700 "$RUNNER_USER_HOME"
+# GitHub's runner keeps its own folder (its settings, its logs) wherever GitHub put it: found from
+# its running process, and closed to others too when it's the job's user's and outside the home.
+RUNNER_DIR=""
+if [ -n "$ALONE" ]; then
+  worker=$(pgrep -f 'bin/Runner\.Worker' | head -n 1 || true)
+  [ -z "$worker" ] || RUNNER_DIR=$(dirname "$(dirname "$(readlink -f "/proc/$worker/exe")")")
+  case "$RUNNER_DIR" in
+    "" | / | "$RUNNER_USER_HOME" | "$RUNNER_USER_HOME"/*) ;;
+    *) [ "$(stat -c %U "$RUNNER_DIR")" != "$RUNNER_USER" ] || chmod go-rwx "$RUNNER_DIR" ;;
+  esac
+  echo "  $RUNNER_USER_HOME: only $RUNNER_USER's${RUNNER_DIR:+ (its runner: $RUNNER_DIR)}"
+fi
 RUNNER_HOME=/home/shipify/runner
 # Slots (ADR 0020): slot 1 is the runner named after the box, in RUNNER_HOME; slot k is
-# <name>-<k>, in RUNNER_HOME/slot-<k>.
+# <name>-<k>, in RUNNER_HOME/slot-<k>. GitHub's machine has one.
+[ -z "$ALONE" ] || RUNNER_SLOTS=1
 RUNNER_SLOTS=${RUNNER_SLOTS:-1}
 case "$RUNNER_SLOTS" in [1-9]) ;; *) echo "RUNNER_SLOTS must be 1 to 9, not $RUNNER_SLOTS."; exit 1 ;; esac
 slot_home() { if [ "$1" = 1 ]; then echo "$RUNNER_HOME"; else echo "$RUNNER_HOME/slot-$1"; fi; }
@@ -520,6 +682,8 @@ slot_name() { if [ "$1" = 1 ]; then echo "$RUNNER_NAME"; else echo "$RUNNER_NAME
 # is installed with umask 022 (task.yml), since the runner's services write everything else with
 # UMask=0077. A test browser is each slot's agent's own, in its cache (ADR 0041).
 TOOL_DIR=/opt/shipify/tool
+# A box's alone: on GitHub's machine its own tool cache, which the job's steps fill (task.yml).
+if [ -z "$ALONE" ]; then
 say "The machine's tools: $TOOL_DIR"
 install -d -m 0755 /opt/shipify
 install -d -o shipify -g shipify -m 0755 "$TOOL_DIR"
@@ -535,10 +699,11 @@ say "The runner's cache of actions: $ACTION_CACHE"
 install -d -o shipify -g shipify -m 0700 "$ACTION_CACHE"
 chown shipify:shipify "$ACTION_CACHE"
 chmod 0700 "$ACTION_CACHE"
+fi
 
 # The agents' own users (setup 5, ADR 0031): slot k's agent runs as shipify-agent-<k>, a system
 # user with no password and no login shell. Its runs go in /srv/shipify-agent-<k>, its own, with
-# group shipify and setgid (2711): the runner can pass through to a run's out/ folder, which it
+# the runner's group and setgid (2711): the runner can pass through to a run's out/ folder, which it
 # reads; other users can pass through but never list it, and each folder in it is closed to them.
 # Not 2710 (setup 11): Podman gives the folders above its own the x bits they lack, as the agent,
 # who isn't in the group, so Linux took the setgid away, and the slot's next out/ wasn't the
@@ -556,8 +721,8 @@ agent_dirs() {
   local u=$1 d
   for d in "$2/cache" "$2/data"; do
     install -d -o "$u" -g "$u" -m 0700 "$d"
-    find "$d" -xdev -group shipify -type d -exec chmod g-s {} +
-    find "$d" -xdev -group shipify -exec chgrp -h "$u" {} +
+    find "$d" -xdev -group "$RUNNER_GROUP" -type d -exec chmod g-s {} +
+    find "$d" -xdev -group "$RUNNER_GROUP" -exec chgrp -h "$u" {} +
     chown "$u:$u" "$d"
     # 00700, not 700: a number with no leading 0 keeps a folder's setgid.
     chmod 00700 "$d"
@@ -570,9 +735,9 @@ for k in $(seq 1 "$RUNNER_SLOTS"); do
   id "$u" >/dev/null 2>&1 ||
     useradd --system --user-group --no-create-home --add-subids-for-system --home-dir "$AGENT_ROOT/$u" --shell /usr/sbin/nologin "$u"
   # Never in the runner's group: out/ folders are the runner's to read, through that group.
-  gpasswd -d "$u" shipify >/dev/null 2>&1 || true
-  install -d -o "$u" -g shipify -m 2711 "$AGENT_ROOT/$u"
-  chown "$u:shipify" "$AGENT_ROOT/$u"
+  gpasswd -d "$u" "$RUNNER_GROUP" >/dev/null 2>&1 || true
+  install -d -o "$u" -g "$RUNNER_GROUP" -m 2711 "$AGENT_ROOT/$u"
+  chown "$u:$RUNNER_GROUP" "$AGENT_ROOT/$u"
   chmod 2711 "$AGENT_ROOT/$u"
   agent_dirs "$u" "$AGENT_ROOT/$u"
   for deny in /etc/cron.deny /etc/at.deny; do
@@ -608,7 +773,7 @@ LOOK_USER=shipify-look
 say "The look server's user: it holds the tools' look keys, so no agent does"
 id "$LOOK_USER" >/dev/null 2>&1 ||
   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$LOOK_USER"
-gpasswd -d "$LOOK_USER" shipify >/dev/null 2>&1 || true
+gpasswd -d "$LOOK_USER" "$RUNNER_GROUP" >/dev/null 2>&1 || true
 for deny in /etc/cron.deny /etc/at.deny; do
   grep -qx "$LOOK_USER" "$deny" 2>/dev/null || echo "$LOOK_USER" >> "$deny"
 done
@@ -690,7 +855,9 @@ lab() {
   systemctl disable --now -q podman.socket podman.service podman-auto-update.timer 2>/dev/null || true
   echo "  done: $(podman --version), docker and docker compose for each slot's agent; no root socket"
 }
-if [ -n "$IMAGE$CONTAINER" ]; then
+if [ -n "$ALONE" ]; then
+  : # GitHub's machine has no lab (ADR 0083): its agent runs no containers.
+elif [ -n "$IMAGE$CONTAINER" ]; then
   say "Containers for the agents"
   echo "  skipped: a box in Docker makes no containers (that would need privileges, ADR 0056)"
 else
@@ -727,14 +894,19 @@ fi
 # only the box's own update (setup 14), which runs nothing the runner gives it but the word to
 # start. sudo starts from no terminal (the runner has none), so no pseudo-terminal either. The rules
 # go in only once visudo accepts them, and come out again if the whole configuration then fails
-# visudo's check, so sudo always keeps working.
+# visudo's check, so sudo always keeps working. On GitHub's machine (setup 24), the job's user
+# starts any user already (GitHub's own rule): no rule of ours. Its agent can't become it.
 say "The sudo rules: the runner starts its slots' agents, the look server and the box's own update, nothing else"
 SUDOERS=/etc/sudoers.d/shipify-agents
 agents=$(for k in $(seq 1 "$RUNNER_SLOTS"); do agent_user "$k"; done | paste -sd, -)
-rule="shipify ALL=($agents,$LOOK_USER) NOPASSWD: ALL"
+if [ -n "$ALONE" ] && sudo -u "$RUNNER_USER" sudo -n -u "$(agent_user 1)" true 2>/dev/null &&
+  sudo -u "$RUNNER_USER" sudo -n -u "$LOOK_USER" true 2>/dev/null; then
+  echo "  none of ours: $RUNNER_USER starts any user already (GitHub's own rule)"
+else
+rule="$RUNNER_USER ALL=($agents,$LOOK_USER) NOPASSWD: ALL"
 rules=$rule${update_rule:+$'\n'$update_rule}
 head="# Written by Shipify box setup (docs/box-setup.md): the runner starts the agents of its slots, the look server, and the box's own update."
-printf '%s\nDefaults:shipify !use_pty\n%s\n' "$head" "$rules" > "$WORK/shipify-agents"
+printf '%s\nDefaults:%s !use_pty\n%s\n' "$head" "$RUNNER_USER" "$rules" > "$WORK/shipify-agents"
 if ! visudo -cqf "$WORK/shipify-agents" >/dev/null 2>&1; then
   # A sudo without the use_pty setting (sudo-rs, an old sudo): the rules alone.
   printf '%s\n%s\n' "$head" "$rules" > "$WORK/shipify-agents"
@@ -747,6 +919,12 @@ if ! visudo -cq >/dev/null 2>&1; then
   exit 1
 fi
 printf '  %s\n' "$rule" ${update_rule:+"$update_rule"}
+fi
+
+# ---------------------------------------------------------------- the box layer (a box's alone)
+# The runners and their services, and what keeps a box going. GitHub's machine has its own runner,
+# and GitHub deletes the machine after the job.
+if [ -z "$ALONE" ]; then
 
 # The newest runner, downloaded once and checked against GitHub's checksum.
 TARBALL=""
@@ -895,6 +1073,19 @@ install_unit() {
   systemctl --no-pager status "$unit" | head -n 5 || true
 }
 
+# A memory kill stops one process, never its slot (setup 23). When memory runs out, the kernel kills
+# one process (an agent, a test, a container), and systemd's own default then stopped the whole
+# slot: its runner, and the run it held. OOMPolicy=continue on every slot (one drop-in for each
+# shipify-box-* unit), so the run carries on and says what broke. A daemon-reload takes it, with no
+# slot restarted, so a box's own update applies it too.
+if [ -z "$CONTAINER" ] && [ -d /run/systemd/system ]; then
+  say "A memory kill stops one process, never its slot"
+  printf '%s\n' "# Written by Shipify box setup (docs/box-setup.md): a memory kill stops one process, never the slot and its run." \
+    "[Service]" "OOMPolicy=continue" > "$WORK/oom.conf"
+  if put_file "$WORK/oom.conf" /etc/systemd/system/shipify-box-.service.d/50-oom.conf; then systemctl daemon-reload; fi
+  echo "  on: OOMPolicy=continue for each slot"
+fi
+
 if [ -n "$CONTAINER" ]; then
   say "The slots: the container runs them (box/container.sh), restarting each that stops"
   rm -f "$UNIT_FILE"
@@ -918,6 +1109,55 @@ for k in $(seq 1 "$RUNNER_SLOTS"); do
   install_unit "$WORK/shipify-box-$name.service" "shipify-box-$name.service" "$restart"
 done
 rm -f "$UNIT_FILE"
+fi
+
+# A slot whose runner stopped hearing from GitHub starts again (setup 22). While it waits for a
+# job, a slot's runner holds a connection GitHub answers about once a minute. After a power cut,
+# workpi's three runners went quiet at once, with the Pi, its network and Tailscale all fine: their
+# connections hung, they said nothing, and they never reconnected. So every 5 minutes a check
+# restarts a slot whose runner has received nothing for 10 minutes, with no job running and its
+# service up for 10 minutes. A slot running a job is never touched. Root's own script, as the
+# restart's: it runs nothing the runner or an agent can write.
+if [ -z "$CONTAINER" ] && [ -d /run/systemd/system ]; then
+say "A slot whose runner stops hearing from GitHub starts again"
+CHECK_SH=/usr/local/sbin/shipify-slots-check
+cat > "$WORK/check.sh" <<'SH'
+#!/bin/sh
+# Written by Shipify box setup (docs/box-setup.md): a slot whose runner stopped hearing from GitHub starts again.
+limit=600
+now=$(cut -d. -f1 /proc/uptime)
+# A process's slot, from its cgroup: shipify-box-<name>[-k].service.
+slot_of() { sed -n 's|^0::.*/\(shipify-box-[^/]*\.service\)$|\1|p' "/proc/$1/cgroup" 2>/dev/null; }
+busy=$(for p in $(pgrep -u shipify -f 'bin/Runner\.Worker'); do slot_of "$p"; done)
+# Each HTTPS connection's process and the seconds since it last received anything.
+heard=$(ss -tnpi state established '( dport = :443 )' 2>/dev/null | awk '
+  /users:\(\(/ { pid = ""; if (match($0, /pid=[0-9]+/)) pid = substr($0, RSTART + 4, RLENGTH - 4); next }
+  pid != "" { for (i = 1; i <= NF; i++) if ($i ~ /^lastrcv:/) print pid, int(substr($i, 9) / 1000); pid = "" }')
+for p in $(pgrep -u shipify -f 'bin/Runner\.Listener'); do
+  unit=$(slot_of "$p")
+  [ -n "$unit" ] || continue
+  printf '%s\n' "$busy" | grep -qxF "$unit" && continue
+  since=$(systemctl show -p ActiveEnterTimestampMonotonic --value "$unit")
+  [ $((now - ${since:-0} / 1000000)) -ge "$limit" ] || continue
+  last=$(printf '%s\n' "$heard" | awk -v p="$p" '$1 == p && (m == "" || $2 < m) { m = $2 } END { print m }')
+  [ -n "$last" ] && [ "$last" -lt "$limit" ] && continue
+  echo "${unit%.service}: its runner has heard nothing from GitHub for ${last:-$limit}+ s, and runs no job: starting it again"
+  systemctl restart "$unit"
+done
+SH
+cmp -s "$WORK/check.sh" "$CHECK_SH" || install -m 0755 "$WORK/check.sh" "$CHECK_SH"
+printf '%s\n' "# Written by Shipify box setup (docs/box-setup.md): a slot whose runner stopped hearing from GitHub starts again." \
+  "[Unit]" "Description=Shipify box: start again a slot whose runner stopped hearing from GitHub" \
+  "[Service]" "Type=oneshot" "ExecStart=$CHECK_SH" > "$WORK/check.service"
+printf '%s\n' "# Written by Shipify box setup (docs/box-setup.md): every 5 minutes." \
+  "[Unit]" "Description=Shipify box: check the slots' runners every 5 minutes" \
+  "[Timer]" "OnBootSec=10min" "OnUnitActiveSec=5min" "[Install]" "WantedBy=timers.target" > "$WORK/check.timer"
+changed=""
+put_file "$WORK/check.service" /etc/systemd/system/shipify-slots-check.service && changed=1
+put_file "$WORK/check.timer" /etc/systemd/system/shipify-slots-check.timer && changed=1
+[ -z "$changed" ] || systemctl daemon-reload
+systemctl enable -q --now shipify-slots-check.timer
+echo "  on: every 5 minutes; a slot whose runner heard nothing for 10 minutes, with no job, starts again"
 fi
 
 # updating_now <log>: the newest step of the updates under way in their dpkg log, or nothing. Never
@@ -949,6 +1189,7 @@ else
 fi
 [ ! -f /var/run/reboot-required ] || echo "  they need a restart: it happens from 04:30 by itself, once no slot runs a task, or run: sudo reboot"
 fi
+fi # the box layer's runners
 
 # Tailscale, then the firewall, then Cockpit on 127.0.0.1 only, shared with your own devices by
 # `tailscale serve`. The firewall comes before Cockpit, so a Cockpit that doesn't install or serve
@@ -1111,7 +1352,9 @@ firewall() {
 # with no wait; with only an ICMP error, a connection waited for its first retry. Only what an
 # agent's own sockets send goes through its chain: the machine's own packets (a ping's reply,
 # IPv6's neighbour discovery, that ICMP error) have no user, a rule that names users never matches
-# them, and they fell through to a reject.
+# them, and they fell through to a reject. Azure's host address (setup 24), 168.63.129.16, where
+# GitHub's machines run: its wireserver (the VM's own settings) and health probes, a public address
+# that no network rule of Azure's filters. Its DNS stays open, as the rule before it says.
 AGENTS_NET=/etc/shipify/agents-net.nft
 AGENTS_NET_UNIT=shipify-agents-net.service
 # agent_ids: each agent's user ID and the range of IDs its containers use, and the look server's
@@ -1139,7 +1382,7 @@ table inet shipify_agents {
   }
   chain agents {
     meta l4proto { tcp, udp } th dport 53 accept
-    ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } goto refuse
+    ip daddr { 10.0.0.0/8, 100.64.0.0/10, 168.63.129.16, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } goto refuse
     ip daddr 127.0.0.0/8 tcp dport { 22, 9090 } goto refuse
     ip6 daddr ::1 tcp dport { 22, 9090 } goto refuse
     ip6 daddr != ::1 goto refuse
@@ -1156,9 +1399,18 @@ if [ -n "$CONTAINER" ]; then
   echo "  skipped: a box in Docker reaches what its host lets it"
 else
   say "The agents' network: the internet, never a private network"
-  command -v nft >/dev/null || apt_get install -y -q nftables
+  # GitHub's image may have no nft, nor apt's lists for it: read once when the install needs them.
+  command -v nft >/dev/null || apt_get install -y -q nftables || { apt_update && apt_get install -y -q nftables; }
   agents_net "$(agent_ids)" > "$WORK/agents-net.nft"
   put_file "$WORK/agents-net.nft" "$AGENTS_NET" || true
+  if [ -n "$ALONE" ]; then
+    # GitHub's machine lives for one job: loaded now, with no service for the next start.
+    if nft -f "$AGENTS_NET"; then
+      echo "  on: no agent, nor the look server, reaches a private network, a metadata or Azure's host address, or an IPv6 address"
+    else
+      echo "  ✗ the agents' network rules didn't load (above)"
+    fi
+  else
   # As Debian's own nftables service loads its file, but this table alone, and nothing flushed.
   printf '%s\n' "# Written by Shipify box setup (docs/box-setup.md): the agents reach no private network." \
     "[Unit]" "Description=Shipify: the agents reach no private network" "Wants=network-pre.target" \
@@ -1172,7 +1424,59 @@ else
   else
     echo "  ✗ the agents' network rules didn't load (above: sudo systemctl status $AGENTS_NET_UNIT)"
   fi
+  fi
 fi
+# The view (setup 26, ADR 0084), on GitHub's machine alone: its image leaves much of its disk open
+# to every user (chmod -R 777 on /opt, /usr/share, /usr/local/bin…), and the job runs what is there
+# after the agent, with its keys and sudo. So the agents and the look server see the disk read-only,
+# but for their home, /tmp and /var/tmp: each start as them (cli/lib/sandbox.ts, sudoAs) goes
+# through the view, in a mount namespace of its own that ends with the command. Nothing on the disk
+# is changed or closed. A box's disk is its OS's own, closed to them, and its runner has no root to
+# make a view.
+VIEW=/etc/shipify/view
+if [ -n "$ALONE" ]; then
+  say "The view: the disk read-only to the agents and the look server"
+  cat > "$WORK/view" <<'SH'
+#!/bin/sh
+# Written by Shipify box setup (docs/box-setup.md, ADR 0084), on GitHub's machine alone.
+# view <user> <command…>: the command as one of the sandbox's users, run by root (the job's user's
+# sudo), in a mount namespace of its own where the disk is read-only but for the user's home, /tmp
+# and /var/tmp. The namespace ends with the command; nothing changes outside it.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+case "${1:-}" in
+  shipify-agent-[1-9] | shipify-look) ;;
+  *) echo "view: ${1:-no user} is none of the sandbox's users" >&2; exit 126 ;;
+esac
+[ "$#" -gt 1 ] || { echo "view: no command for $1" >&2; exit 126; }
+[ "$(id -u)" = 0 ] || { echo "view: runs as root" >&2; exit 126; }
+u=$1
+shift
+entry=$(getent passwd "$u") || { echo "view: no user $u" >&2; exit 126; }
+gid=$(printf '%s\n' "$entry" | cut -d: -f4)
+home=$(printf '%s\n' "$entry" | cut -d: -f6)
+# Each writable folder bound onto itself first (the look server's /nonexistent isn't there), then
+# the disk read-only: that flag binds the disk's own mount alone, in this namespace alone.
+# shellcheck disable=SC2016 # the inner shell's arguments
+exec unshare --mount --propagation private -- sh -euc '
+for d in "$3" /tmp /var/tmp; do
+  [ ! -d "$d" ] || mount --rbind "$d" "$d"
+done
+mount -o remount,bind,ro /
+# The folder it started in, found again through the binds (a relative write in /tmp works).
+cd -- "$PWD" 2>/dev/null || cd /
+u=$1 g=$2
+shift 3
+exec setpriv --reuid "$u" --regid "$g" --init-groups --reset-env -- "$@"
+' view "$u" "$gid" "$home" "$@"
+SH
+  install -m 0755 -o root -g root "$WORK/view" "$VIEW"
+  echo "  $VIEW: each agent writes only its home, /tmp and /var/tmp; the look server only /tmp and /var/tmp"
+fi
+# as_user <user> <command…>: the command as the user, as a run starts it: through the view on
+# GitHub's machine, else sudo.
+as_user() { if [ -n "$ALONE" ]; then "$VIEW" "$@"; else sudo -u "$1" "${@:2}"; fi; }
 # The sandbox, proved: the runner starts each agent without a password, and no agent can read the
 # runner's home, its jobs' folder, a runner process's environment or another slot's runs, nor its
 # own memory from a command, nor, on WSL, reach Windows. Until this passes, the box records no new
@@ -1295,15 +1599,26 @@ wall() {
     walls=""
   fi
 }
-listener=$(pgrep -u shipify -f Runner.Listener | head -n 1 || true)
+# What none of them may read: the runner's home and its jobs' folder; on GitHub's machine (setup
+# 24), the runner's home, the job's temp folder and workspace (SHIPIFY_WALLS: the job names them),
+# its runner's own folder, and its job's process's environment.
+closed=("$RUNNER_USER_HOME")
+if [ -n "$ALONE" ]; then
+  read -r -a named <<<"${SHIPIFY_WALLS:-}"
+  closed+=("${named[@]}")
+  [ -z "$RUNNER_DIR" ] || closed+=("$RUNNER_DIR")
+  [ -z "${worker:-}" ] || closed+=("/proc/$worker/environ")
+else
+  closed+=("$RUNNER_HOME/_work")
+fi
+listener=$(pgrep -u "$RUNNER_USER" -f Runner.Listener | head -n 1 || true)
 for k in $(seq 1 "$RUNNER_SLOTS"); do
   u=$(agent_user "$k")
-  if ! sudo -u shipify sudo -n -u "$u" true; then
+  if ! sudo -u "$RUNNER_USER" sudo -n -u "$u" true; then
     echo "  ✗ the runner can't start $u without a password"
     walls=""
   fi
-  wall "$u" /home/shipify
-  wall "$u" "$RUNNER_HOME/_work"
+  for p in "${closed[@]}"; do wall "$u" "$p"; done
   [ -z "$listener" ] || wall "$u" "/proc/$listener/environ"
   for j in $(seq 1 "$RUNNER_SLOTS"); do
     [ "$j" = "$k" ] || wall "$u" "$AGENT_ROOT/$(agent_user "$j")"
@@ -1315,15 +1630,32 @@ for k in $(seq 1 "$RUNNER_SLOTS"); do
       walls=""
     fi
   done
+  # No sudo, and no group that gives the machine or the runner's files (setup 24), nor the raw disk
+  # (disk, setup 26): on GitHub's machine the job's user has both, and the agent must have neither.
+  # Read as root: no try logged.
+  # Read whole, then matched: under pipefail, a grep -q that ends first could hide a match.
+  case "$(sudo -n -l -U "$u" 2>/dev/null || true)" in
+    *"may run the following"*)
+      echo "  ✗ $u may use sudo"
+      walls=""
+      ;;
+  esac
+  for g in $(id -nG "$u"); do
+    case "$g" in
+      docker | adm | sudo | admin | wheel | lxd | systemd-journal | disk | "$RUNNER_GROUP")
+        echo "  ✗ $u is in the group $g"
+        walls=""
+        ;;
+    esac
+  done
 done
 # The look server's user (setup 16): the runner starts it (else a run has no tools, and says so),
 # and it reads none of the runner's folders nor a slot's runs: a bug in a tool's server, which runs
 # as it, reaches no further.
-if ! sudo -u shipify sudo -n -u "$LOOK_USER" true; then
+if ! sudo -u "$RUNNER_USER" sudo -n -u "$LOOK_USER" true; then
   echo "  ✗ the runner can't start $LOOK_USER without a password, so runs have no tools: run this setup again"
 fi
-wall "$LOOK_USER" /home/shipify
-wall "$LOOK_USER" "$RUNNER_HOME/_work"
+for p in "${closed[@]}"; do wall "$LOOK_USER" "$p"; done
 [ -z "$listener" ] || wall "$LOOK_USER" "/proc/$listener/environ"
 for k in $(seq 1 "$RUNNER_SLOTS"); do
   wall "$LOOK_USER" "$AGENT_ROOT/$(agent_user "$k")"
@@ -1333,7 +1665,7 @@ done
 # lab_ok: ok, unproven (no container ran: the image didn't pull), "" (they don't work), or none
 # (no Podman: the lab didn't install).
 lab_ok=none
-if [ -z "$CONTAINER" ] && command -v podman >/dev/null; then
+if [ -z "$CONTAINER$ALONE" ] && command -v podman >/dev/null; then
   lab_ok=ok
   for k in $(seq 1 "$RUNNER_SLOTS"); do
     u=$(agent_user "$k")
@@ -1356,10 +1688,63 @@ if [ -z "$CONTAINER" ] && command -v podman >/dev/null; then
   [ "$lab_ok" != unproven ] || echo "  containers: each agent's range and store work; no container ran yet (the image didn't pull)"
 fi
 # No command an agent runs can read the agent's memory, where its login is (on a pipe, never in its
-# environment): the kernel lets a process read only its own children's (Ubuntu's own setting).
+# environment): the kernel lets a process read only its own children's (Ubuntu's own setting). On
+# GitHub's machine, the job's alone, the layer sets it when it's lower (setup 24); a box's is yours.
+if [ -n "$ALONE" ] && [ "$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 0)" -lt 1 ]; then
+  sysctl -qw kernel.yama.ptrace_scope=1 || true
+fi
 if [ "$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 0)" -lt 1 ]; then
   echo "  ✗ an agent's commands can read its memory: put kernel.yama.ptrace_scope = 1 in /etc/sysctl.d/10-ptrace.conf, then sudo sysctl --system"
   walls=""
+fi
+# The disk (setup 26, ADR 0084), on every machine, as a run starts each of them (as_user): no agent
+# nor the look server changes what the job runs after it, which holds the job's keys and sudo:
+# Shipify's copy and Node, the machine's tools, git and its templates, the agent's CLI. And each
+# agent can write its own folder and /tmp, where its runs go, else they would fail later, and worse.
+for u in $(for k in $(seq 1 "$RUNNER_SLOTS"); do agent_user "$k"; done) "$LOOK_USER"; do
+  # A start that fails proves nothing below: said, and not passed.
+  if ! as_user "$u" true; then
+    echo "  ✗ $u doesn't start as a run starts it${ALONE:+ (through the view, $VIEW)}"
+    walls=""
+    continue
+  fi
+  for p in /opt /opt/hostedtoolcache "$TOOL_DIR" /usr/local/bin /usr/share/git-core; do
+    if [ -e "$p" ] && as_user "$u" test -w "$p"; then
+      echo "  ✗ $u can change $p"
+      walls=""
+    fi
+  done
+  [ "$u" != "$LOOK_USER" ] || continue
+  for p in "$AGENT_ROOT/$u" /tmp; do
+    if ! as_user "$u" test -w "$p"; then
+      echo "  ✗ $u can't write $p, so its runs would fail"
+      walls=""
+    fi
+  done
+done
+# The view itself (setup 26), on GitHub's machine: a folder and a file in it that every user may
+# change, made on the disk here, can't be changed through it, nor can anything be made in the
+# folder, by any of them; nor in a user namespace of its own (`unshare -r -m`, then a remount),
+# whether the image allows one or not: the kernel keeps the disk read-only there. Then they go. A
+# box has no view: its disk has nothing open to every user where it matters (above).
+if [ -n "$ALONE" ]; then
+  probe=$(mktemp -d /etc/shipify/view-check.XXXXXX)
+  chmod 0777 "$probe"
+  install -m 0666 /dev/null "$probe/f"
+  for u in $(for k in $(seq 1 "$RUNNER_SLOTS"); do agent_user "$k"; done) "$LOOK_USER"; do
+    : > "$probe/f"
+    rm -rf "$probe/d"
+    # shellcheck disable=SC2016 # $1 is the inner shell's
+    if as_user "$u" sh -c 'echo open >> "$1/f"' probe "$probe" 2>/dev/null ||
+      as_user "$u" mkdir "$probe/d" 2>/dev/null ||
+      as_user "$u" unshare -r -m sh -c 'mount -o remount,bind,rw / || mount -o remount,rw /; echo open >> "$1/f"' \
+        probe "$probe" >/dev/null 2>&1 || [ -s "$probe/f" ] || [ -e "$probe/d" ]; then
+      echo "  ✗ $u can change the disk through the view ($VIEW)"
+      walls=""
+    fi
+  done
+  rm -rf "$probe"
+  [ -z "$walls" ] || echo "  the disk: read-only to each agent and the look server, but for their home, /tmp and /var/tmp"
 fi
 # The agents' network (setup 9): its rules loaded, and a listener on this machine's own addresses,
 # its private IPv4 one and (setup 11) an IPv6 one, which root reaches and no agent does.
@@ -1415,6 +1800,20 @@ if [ -z "$CONTAINER" ]; then
       fi
     done
   fi
+  # Azure's host address (setup 24), on GitHub's machine: root reaches its wireserver, no agent
+  # nor the look server does.
+  if [ -n "$ALONE" ] && nft list table inet shipify_agents >/dev/null 2>&1; then
+    if reaches "" 168.63.129.16 80; then
+      for u in $(for k in $(seq 1 "$RUNNER_SLOTS"); do agent_user "$k"; done) "$LOOK_USER"; do
+        if reaches "$u" 168.63.129.16 80; then
+          echo "  ✗ $u can reach Azure's host address (168.63.129.16)"
+          walls=""
+        fi
+      done
+    else
+      echo "  Azure's host address: its rule is loaded; not tried (root doesn't reach it here)"
+    fi
+  fi
 fi
 # On WSL (this PC, in Windows), two more walls, which are Windows' settings, so yours to set: no
 # agent can open a Windows drive, and Windows programs don't run from Linux (interop), since one
@@ -1452,17 +1851,26 @@ if [ -n "$windows" ]; then
 fi
 # Setup 14: a check that fails leaves its mark, and no task's agent starts here until a setup passes
 # it (lib/sandbox.ts, prepareRun): a box that updated itself with nobody there never runs tasks
-# with a wall open. The due run and the clean-up still run, and say so.
-SANDBOX_OPEN=/etc/shipify/sandbox-open
+# with a wall open. The due run and the clean-up still run, and say so. On GitHub's machine (setup
+# 24), the run stops before its agent, and the task says why.
 if [ -z "$walls" ]; then
   install -d -m 0755 /etc/shipify
   echo "box setup $SETUP_VERSION's sandbox check failed on $(date -u '+%Y-%m-%d %H:%M UTC')" > "$SANDBOX_OPEN"
   chmod 644 "$SANDBOX_OPEN"
-  echo "The sandbox isn't right (above), so no task runs here until it is; it's safe to run this again."
+  if [ -n "$ALONE" ]; then
+    echo "The sandbox isn't right on GitHub's machine (above), so this run's agent doesn't start: the next run gets a new machine."
+  else
+    echo "The sandbox isn't right (above), so no task runs here until it is; it's safe to run this again."
+  fi
   exit 1
 fi
 rm -f "$SANDBOX_OPEN"
 echo "  done: $RUNNER_SLOTS agent(s) and the look server's user, each walled off"
+# The sandbox layer alone ends here: the rest is a box's.
+if [ -n "$ALONE" ]; then
+  say "Done: the sandbox layer, checked, so this run's agent may start"
+  exit 0
+fi
 
 # cloud-init off, once the box is set up (setup 17): an image's first boot is its job (the user,
 # the network, SSH's keys), but at every boot after it, it put back the image's hostname and

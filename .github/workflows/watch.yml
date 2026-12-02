@@ -71,7 +71,8 @@ jobs:
               && contains(github.event.issue.labels.*.name, 'shipify-status')
               && (github.event.sender.login == vars.SHIPIFY_OWNER
                   || github.event.sender.login == format('{0}[bot]', vars.SHIPIFY_DOOR_SLUG))))
-    runs-on: ${{ inputs.run == 'cleanup' && fromJSON(format('["self-hosted","box-{0}"]', inputs.box)) || github.event.label.name == 'watch:alert-github' && 'ubuntu-latest' || fromJSON('["self-hosted","shipify-box"]') }}
+    # A due run goes to GitHub's machine while no box is online (SHIPIFY_BACKUP, ADR 0083).
+    runs-on: ${{ inputs.run == 'cleanup' && fromJSON(format('["self-hosted","box-{0}"]', inputs.box)) || github.event.label.name == 'watch:alert-github' && 'ubuntu-latest' || vars.SHIPIFY_BACKUP == 'github' && (github.event_name == 'push' || github.event.label.name == 'watch:due' || inputs.run == 'due') && 'ubuntu-24.04-arm' || fromJSON('["self-hosted","shipify-box"]') }}
     timeout-minutes: 20
     env:
       RUN: ${{ (github.event_name == 'push' || github.event.label.name == 'watch:due' || inputs.run == 'due') && 'due' || (github.event.label.name == 'watch:alert' || github.event.label.name == 'watch:alert-github' || inputs.run == 'alert') && 'alert' || 'cleanup' }}

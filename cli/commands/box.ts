@@ -8,7 +8,7 @@
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { BOX_LABEL, boxOf } from "../contracts/index.ts";
+import { BOX_LABEL, boxOf, slotUp } from "../contracts/index.ts";
 import { yourAccounts } from "../lib/accounts.ts";
 import { defaultAgent, loadExecutors, loginOf } from "../lib/agents.ts";
 import { boxFacts, factLines } from "../lib/box-facts.ts";
@@ -1009,7 +1009,7 @@ export function boxList(): Result {
   const names = [...new Set(all.map(boxOf))].sort();
   const rows = names.map((box) => {
     const slots = all.filter((r) => boxOf(r) === box);
-    const online = slots.filter((r) => r.status === "online");
+    const online = slots.filter(slotUp);
     const busy = online.filter((r) => r.busy).length;
     const state = !online.length ? "offline" : busy === online.length ? "busy" : "online";
     const off = slots.length - online.length;
@@ -1017,9 +1017,7 @@ export function boxList(): Result {
     const detail = `${slots.length} slot(s)${busy ? `, ${busy} busy` : ""}${online.length && off ? `, ${off} offline` : ""}${sandbox}`;
     return `  ${box.padEnd(16)} ${state.padEnd(8)} ${detail.padEnd(36)} ${(slots[0]?.os ?? "").padEnd(8)} ${web[box] ?? ""}`.trimEnd();
   });
-  const up = names.filter((box) =>
-    all.some((r) => boxOf(r) === box && r.status === "online"),
-  ).length;
+  const up = names.filter((box) => all.some((r) => boxOf(r) === box && slotUp(r))).length;
   return ok("box list", `${names.length} box(es), ${up} online`, {
     data: names.length
       ? [

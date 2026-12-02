@@ -11,6 +11,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   symlinkSync,
   utimesSync,
@@ -33,6 +34,7 @@ import {
   listOut,
   lookArgs,
   onBox,
+  onGitHubMachine,
   prepareRun,
   pruneContainers,
   REAL_IO,
@@ -46,6 +48,8 @@ import {
   slotOf,
   stopLook,
   sudoArgs,
+  sudoAs,
+  VIEW,
 } from "../cli/lib/sandbox.ts";
 
 interface Call {
@@ -151,14 +155,91 @@ describe("the sandbox: who runs where", () => {
     };
     // This PC and tests: not in a job.
     expect(onBox({}, root)).toBeUndefined();
-    // GitHub's own machines: not a box.
-    expect(
-      onBox({ GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted" }, root),
-    ).toBeUndefined();
     expect(onBox({ ...job, RUNNER_NAME: "homepi-2" }, root)).toEqual({ slot: 2 });
     // Slot 1 has no folder: setup 5 never ran for it. No agent runs as the runner instead.
     expect(() => onBox({ ...job, RUNNER_NAME: "homepi" }, root)).toThrow(/no sandbox/);
     expect(() => onBox({ ...job, RUNNER_NAME: "someone-else" }, root)).toThrow(/box add/);
+  });
+
+  it("on GitHub's machine, runs the agent in slot 1 only once its sandbox layer passed, never as the job's user (ADR 0083)", () => {
+    const root = mkdtempSync(join(tmpdir(), "srv-"));
+    const open = join(root, "sandbox-open");
+    const hosted = { GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted" };
+    expect(onGitHubMachine(hosted)).toBe(true);
+    expect(onGitHubMachine({ ...hosted, SHIPIFY_BOX: "homepi" })).toBe(false);
+    expect(onGitHubMachine({ RUNNER_ENVIRONMENT: "github-hosted" })).toBe(false);
+    // No layer ran: no agent at all (before ADR 0083, it ran as the job's own user, with sudo).
+    expect(() => onBox(hosted, root, open)).toThrow(/sandbox layer didn't pass/);
+    // The layer made slot 1, and its mark says the check hasn't passed (cut off, or failed).
+    mkdirSync(join(root, "shipify-agent-1"));
+    writeFileSync(open, "the sandbox layer hasn't passed its check\n");
+    expect(() => onBox(hosted, root, open)).toThrow(/never as the job's own user/);
+    // Passed, but no view (ADR 0084): still no agent.
+    rmSync(open);
+    const view = join(root, "view");
+    expect(() => onBox(hosted, root, open, view)).toThrow(/no read-only view of the disk/);
+    // Passed, with its view: slot 1.
+    writeFileSync(view, "#!/bin/sh\n");
+    expect(onBox(hosted, root, open, view)).toEqual({ slot: 1 });
+    // A job on a runner that's neither: no agent.
+    expect(() => onBox({ GITHUB_ACTIONS: "true" }, root, open, view)).toThrow(/only in a sandbox/);
+  });
+
+  it("starts every command as an agent or the look server one way: sudo -u on a box, the view on GitHub's machine (ADR 0084)", async () => {
+    const hosted = { GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted" };
+    expect(sudoAs("shipify-agent-1", {})).toEqual(["-n", "-u", "shipify-agent-1", "--"]);
+    expect(sudoAs("shipify-agent-1", { ...hosted, SHIPIFY_BOX: "homepi" })).toEqual([
+      "-n",
+      "-u",
+      "shipify-agent-1",
+      "--",
+    ]);
+    expect(sudoAs("shipify-look", hosted)).toEqual(["-n", VIEW, "shipify-look"]);
+    expect(VIEW).toBe("/etc/shipify/view");
+    // The four starts, on GitHub's machine: each begins `sudo -n /etc/shipify/view <user>`.
+    const saved = { a: process.env.GITHUB_ACTIONS, r: process.env.RUNNER_ENVIRONMENT };
+    Object.assign(process.env, hosted);
+    try {
+      const io = fakeIo((c) => (isLeftCheck(c) ? { code: 1 } : {}));
+      await asAgent(
+        1,
+        ["claude"],
+        { cwd: "/srv/shipify-agent-1/run-9/work", timeoutMs: 60_000 },
+        io,
+      );
+      killAll(1, io);
+      stopLook(4242, io);
+      const sudo = io.calls.filter((c) => c.cmd === "sudo").map((c) => c.args.slice(0, 4));
+      expect(sudo).toEqual([
+        ["-n", VIEW, "shipify-agent-1", "/usr/bin/env"],
+        ["-n", VIEW, "shipify-agent-1", "kill"],
+        ["-n", VIEW, "shipify-look", "kill"],
+      ]);
+      expect(lookArgs(["node", "ship.mjs"]).slice(0, 4)).toEqual([
+        "-n",
+        VIEW,
+        "shipify-look",
+        "/usr/bin/env",
+      ]);
+    } finally {
+      for (const [k, v] of [
+        ["GITHUB_ACTIONS", saved.a],
+        ["RUNNER_ENVIRONMENT", saved.r],
+      ] as const)
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+    }
+    // No other way to start one: in the whole CLI, sudo's `-n -u` is in sudoAs alone.
+    const cli = join(import.meta.dirname, "..", "cli");
+    const found = readdirSync(cli, { recursive: true, encoding: "utf8" })
+      .filter((f) => f.endsWith(".ts"))
+      .flatMap((f) =>
+        (readFileSync(join(cli, f), "utf8").match(/"-n",\s*"-u"/g) ?? []).map(() => f),
+      );
+    expect(found).toEqual([join("lib", "sandbox.ts")]);
+    expect(readFileSync(join(cli, "lib", "sandbox.ts"), "utf8")).toContain(
+      '["-n", VIEW, user] : ["-n", "-u", user, "--"]',
+    );
   });
 
   it("lays out a run's folders, and refuses a run id that isn't one", () => {

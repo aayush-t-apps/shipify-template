@@ -211,9 +211,13 @@ const WORD = { "needs-you": "Needs you", open: "Open", stuck: "Stopped", closed:
 const dot = (s, w = WORD[s] || cap(s)) => h(`span.st.${s}`, w);
 const mark = (ok, w) => dot(ok ? "ok" : "bad", w);
 const online = () => S.list?.boxes.some((b) => b.online);
+// No box online: GitHub's machines take the runs while the backup is on, or the switch to them is
+// on its way (ADR 0083).
+const AWAY = { on: "Starting on GitHub's machine", asked: "Switching to GitHub's machine…" };
+const away = () => AWAY[S.list?.backup] || "Waiting for a box";
 const working = (r) =>
   r.queued
-    ? h("span.st.open", online() ? "Queued" : "Waiting for a box")
+    ? h("span.st.open", online() ? "Queued" : away())
     : // Its clock hidden from a screen reader, which would say it each second.
       h(
         "span.st.working",
@@ -325,7 +329,7 @@ const soon = (t) =>
   (t.task.open || t.task.wakes) &&
   waits(t) &&
   !NORUN.test(t.messages.at(-1).md) &&
-  (() => h("span.st.working", online() ? "Starting…" : "Waiting for a box"));
+  (() => h("span.st.working", online() ? "Starting…" : away()));
 const IMG = /^image\/(png|jpeg|gif|webp)$/;
 const free = (u) => URL.revokeObjectURL(u);
 const save = (name, text, u = URL.createObjectURL(new Blob([text]))) => {
@@ -612,7 +616,17 @@ function drawList() {
   const box = { href: "#/setup", title: "Status & setup" };
   const next = h(
     "div",
-    !GUEST && h(`a.boxes${on.length ? ".live" : ""}`, box, boxes || "No box online: tasks wait"),
+    !GUEST &&
+      h(
+        `a.boxes${on.length ? ".live" : ""}`,
+        box,
+        boxes ||
+          {
+            on: "No box online: GitHub's machines take tasks",
+            asked: "No box online: switching to GitHub's machines",
+          }[L.backup] ||
+          "No box online: tasks wait",
+      ),
     h(
       "div.tabs",
       { role: "group", "aria-label": "Show" },
@@ -1240,6 +1254,8 @@ async function sendIt(p) {
       const last = S.threads[k]?.messages.at(-1)?.id;
       queue(k).push({ sys: p.note || s.text, keep: !p.note, last, t: Date.now() });
     }
+    // No box online (ADR 0083): where your words run, a minute under them; the run's line goes on.
+    else if (s.note) queue(k).push({ sys: s.note, t: Date.now() });
     // One read after a send, however many go.
     clearTimeout(R.sent);
     R.sent = setTimeout(tick, 5500);
@@ -1390,6 +1406,8 @@ const gotList = (d) => {
   const k = JSON.stringify([
     n,
     online(),
+    // Where a waiting run starts (ADR 0083): its words change with it.
+    d.backup,
     d.running.filter((r) => r.n === n),
     d.tasks.find((t) => t.n === n)?.state,
   ]);

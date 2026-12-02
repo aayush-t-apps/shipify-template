@@ -19,6 +19,7 @@ import {
 } from "../commands/task/deploys.ts";
 import { cleanable } from "../commands/task/sweep.ts";
 import {
+  isAgain,
   LIBRARY_LABEL,
   namesPick,
   PROJECT_LABEL,
@@ -61,6 +62,7 @@ import { defaultAgent, executors, taskChoice } from "./agent.ts";
 import { type Context, guestOf, type ToolAct, yourWords } from "./decide.ts";
 import { instantAnswer } from "./instant.ts";
 import { hash8 } from "./keys.ts";
+import { isFirst, replyWords } from "./parts.ts";
 import { placed, readsFamily } from "./projects.ts";
 import type { Author, Said, Snapshot, Trigger } from "./types.ts";
 
@@ -204,6 +206,27 @@ export function recordAccount(n: number, r: TaskRecord): string | undefined {
 }
 
 /**
+ * The repos a task's words name, which plan's kept lists must have (ADR 0081): the title's, and each
+ * one its new words look at (the task's text when it's new or edited, and your messages no run has
+ * read). Words read before named theirs to an earlier plan, which read the list then. Each goes to
+ * its owner's list: Shipify's own account's (a plain name too), or the task's other account's.
+ */
+export function namedRepos(o: {
+  titled?: string;
+  fresh: string[];
+  own: string;
+  account?: string;
+}): { own: string[]; theirs: string[] } {
+  const names = [...new Set([...(o.titled ? [o.titled] : []), ...o.fresh.flatMap(looksAt)])];
+  const ownerOf = (r: string) => (r.includes("/") ? r.split("/")[0]?.toLowerCase() : undefined);
+  const account = o.account?.toLowerCase();
+  return {
+    own: names.filter((r) => [undefined, o.own.toLowerCase()].includes(ownerOf(r))),
+    theirs: account ? names.filter((r) => ownerOf(r) === account) : [],
+  };
+}
+
+/**
  * The read token for a repo (ADR 0045): the repos App's for one on the task's other account (the
  * token minted for it before plan), else the bot's.
  */
@@ -234,8 +257,19 @@ export async function snapshot(
   const all = forms();
   const guest = ia.from?.guest;
   const parsed = parsedOf(issue.title, words, guest, all);
-  // The repo the title names: a list kept on the box must have it, else it's read again.
+  // The repos your words name: a list kept on the box must have them, else it's read again.
   const named = parsed.kind === "app" || parsed.kind === "op" ? parsed.project : undefined;
+  const needs = namedRepos({
+    ...(named ? { titled: named } : {}),
+    fresh: [
+      ...(state.bodyHash === textHash(issue) ? [] : [issue.title, words]),
+      ...said
+        .filter((c) => (c.author === "owner" || c.author === "door") && c.id > state.seen)
+        .map((c) => c.text),
+    ],
+    own: platformAccount(),
+    ...(account ? { account } : {}),
+  });
   // A box keeps its repo lists in the runner's own cache for the next runs' plans; elsewhere none.
   const keep = boxCache();
   const accountToken = account ? process.env.SHIPIFY_ACCOUNT_TOKEN || undefined : undefined;
@@ -267,7 +301,7 @@ export async function snapshot(
     try {
       return await reposKept(process.env.SHIPIFY_READ_TOKEN || undefined, {
         ...(keep ? { keep } : {}),
-        ...(named && !named.includes("/") ? { needs: named } : {}),
+        needs: needs.own,
       });
     } catch {
       return [];
@@ -278,7 +312,7 @@ export async function snapshot(
       ? reposKept(accountToken, {
           account,
           ...(keep ? { keep } : {}),
-          ...(named?.includes("/") ? { needs: named } : {}),
+          needs: needs.theirs,
         }).then(
           (v) => ({ v }),
           (e: unknown) => ({ e }),
@@ -400,6 +434,33 @@ export async function snapshot(
       process.stderr.write(`  … its sub-tasks couldn't be read: ${(e as Error).message}\n`);
       s.familyUnread = true;
     }
+  // A joined split's parts, once every one has closed (ADR 0085): their briefs and last replies,
+  // for the join's prompt, in one read more; until the join's PR is open, so a run that carries
+  // it on (`continue`) has them too, and none after. Failing, the prompt says what it couldn't read.
+  const split = s.family?.parent.number === n ? s.family.parts.filter((p) => !isFirst(p)) : [];
+  const prOpen = (state.prs ?? []).some((u) => (state.prInfo?.[u]?.state ?? "open") === "open");
+  if (
+    opts.look &&
+    state.join &&
+    !prOpen &&
+    split.length &&
+    split.every((p) => p.state === "closed")
+  )
+    try {
+      s.joined = rec()
+        .joinRead(n)
+        .map((p) => {
+          const reply = p.comments.findLast((c) => c.author === RUN_WRITER && readReply(c.body));
+          return {
+            number: p.number,
+            body: p.body,
+            ...(reply ? { reply: replyWords(reply.body) } : {}),
+          };
+        });
+    } catch (e) {
+      process.stderr.write(`  … the parts to join couldn't be read: ${(e as Error).message}\n`);
+      s.joined = [];
+    }
   // A clean start (ADR 0070): its chats, read only when your new words ask for one (a new chat's
   // too), or say yes to its list. The read failing leaves none: nothing is listed or closed.
   const asks = [
@@ -476,6 +537,8 @@ export function saidOf(n: number, comments: RecordComment[], statusId?: number):
       const a = authorOf(c.user.login, c.body, never);
       // A run's reply names the files it made (ADR 0071): the next run in the chat gets them.
       const made = a.author === "run" ? readReply(c.body)?.files : undefined;
+      // The watch's start once more (task #786, #853): the door App's, never your words.
+      const again = a.author === "other" && c.user.login === doorLogin() && isAgain(c.body);
       return {
         id: c.id,
         author: a.author,
@@ -485,6 +548,7 @@ export function saidOf(n: number, comments: RecordComment[], statusId?: number):
         channel: a.from ? a.from.channel : "github",
         ...(a.from ? { from: a.from } : {}),
         ...(made?.length ? { made: made.map((f) => ({ name: f.name, ref: f.ref })) } : {}),
+        ...(again ? { again: true as const } : {}),
       };
     });
 }

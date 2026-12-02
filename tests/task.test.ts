@@ -1154,6 +1154,8 @@ describe("boxes: slots, so a box runs several tasks at once (ADR 0020)", () => {
     expect(whereThisRuns("homepi", "homepi")).toBe("homepi");
     // A box from before slots has no SHIPIFY_BOX: its runner's name.
     expect(whereThisRuns("homepi", undefined)).toBe("homepi");
+    // A backup run (ADR 0083): GitHub names its runner "GitHub Actions 12"; the details say why.
+    expect(whereThisRuns("GitHub Actions 12", undefined, true)).toBe("GitHub's machine (backup)");
   });
 
   it("finds every slot's workspace on the box, and just this one elsewhere", () => {
@@ -1482,7 +1484,7 @@ describe("boxes: what a box says about itself", () => {
           "/run/reboot-required.pkgs": "linux-image-raspi\n",
           "/etc/apt/apt.conf.d/52shipify-updates":
             'Unattended-Upgrade::Automatic-Reboot "false";\n',
-          "/etc/systemd/system/shipify-box-restart.timer":
+          "/etc/systemd/system/shipify-restart.timer":
             "[Timer]\nOnCalendar=*-*-* 04:30/10:00\nOnCalendar=*-*-* 05,06:00/10:00\n",
         })[f],
       exec: () => "",

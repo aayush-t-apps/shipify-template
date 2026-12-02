@@ -3,12 +3,11 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { readFindings, replyLine } from "../../cli/contracts/index.ts";
 import { handle } from "../../edge/src/app.ts";
-import { devicesOf, type Env, keepDevices } from "../../edge/src/env.ts";
+import type { Env } from "../../edge/src/env.ts";
 import { GUESTS_KEY } from "../../edge/src/guests.ts";
-import { type Device, deviceOf } from "../../edge/src/push.ts";
-import { browser, pushKey } from "./browser.ts";
+import { browser } from "../notify/browser.ts";
+import { localBox } from "../notify/local.ts";
 import { CHAT, DOOR, envFor, type Keys, keys, runToken, world } from "./fake.ts";
-import { memoryKv } from "./kv.ts";
 import { memoryR2 } from "./r2.ts";
 
 let k: Keys;
@@ -348,12 +347,14 @@ describe("POST /door/replied", () => {
     f.w.variables.SHIPIFY_PEOPLE = JSON.stringify([
       { name: "owner", on: { github: "owner", telegram: String(CHAT), web: "me" } },
     ]);
-    const store = memoryKv();
+    // notify, as the edge's NOTIFY: its real code, reaching the world's push services.
+    const box = localBox("shipify", {
+      now: () => f.w.at,
+      fetch: (input, init) => f.deps.fetch(input, init),
+    });
     const b = await browser();
-    await keepDevices(store.kv, "web", "me", [
-      { ...(deviceOf(b.subscription) as Device), at: f.w.at },
-    ]);
-    const env = envFor(k, { FILES: store.kv, WEB_PUSH_KEY: pushKey() } as unknown as Partial<Env>);
+    await box.notify.save("me", b.subscription);
+    const env = envFor(k, { NOTIFY: box.notify } as unknown as Partial<Env>);
     const device = "https://fcm.googleapis.com/fcm/send/abc123";
     const pushes = () => f.w.calls.filter((c) => c === `POST ${device.slice(8)}`).length;
     f.w.apps[device] = { status: 201 };
@@ -375,38 +376,32 @@ describe("POST /door/replied", () => {
     // Once: a reply marked already tells no one.
     expect(await said(both.id)).toEqual({ sent: 0, already: true });
     expect(pushes()).toBe(2);
-    // With no key, nothing is fetched.
+    // Without notify, nothing is fetched.
     const alone = f.reply(task.number, line({ to: ["web:me"] }));
-    expect(await said(alone.id, envFor(k, { FILES: store.kv } as unknown as Partial<Env>))).toEqual(
-      { sent: 0, refused: 0 },
-    );
+    expect(await said(alone.id, envFor(k, {}))).toEqual({ sent: 0, refused: 0 });
     expect(pushes()).toBe(2);
     expect(alone.reactions.map((r) => r.content)).toEqual(["rocket"]);
-    // Each send's one log line says how each push service answered, and what the store said.
+    // Each send's one log line says how each push service answered, or why notify didn't take it.
     const logged = () => f.w.logs.filter((l) => l.includes('"door.out.failed"')).at(-1) ?? "";
     expect(logged()).toContain('"statuses":["Google 500"]');
-    store.state.down = true;
-    await said(f.reply(task.number, line({ to })).id);
-    store.state.down = false;
-    expect(logged()).toContain("the store didn't read");
-    expect(logged()).toContain("KV: over its limits");
+    const down = { ...box.notify, send: () => Promise.reject(new Error("notify is down")) };
+    const downEnv = envFor(k, { NOTIFY: down } as unknown as Partial<Env>);
+    const lost = f.reply(task.number, line({ to }));
+    expect(await said(lost.id, downEnv)).toEqual({ sent: 1, refused: 0 });
+    expect(logged()).toContain("notify didn't take it");
+    expect(logged()).toContain("notify is down");
     // A device turned on while a gone one rings stays: only what came back gone is dropped.
     const other = await browser("https://updates.push.services.mozilla.com/wpush/v2/new");
     const plain = f.deps.fetch;
     f.deps.fetch = async (input, init) => {
-      if (input === device)
-        await keepDevices(store.kv, "web", "me", [
-          ...(await devicesOf(store.kv, "web", "me")),
-          { ...(deviceOf(other.subscription) as Device), at: f.w.at },
-        ]);
+      if (input === device) await box.notify.save("me", other.subscription);
       return plain(input, init);
     };
     f.w.apps[device] = { status: 410 };
     await said(f.reply(task.number, line({ to })).id);
     f.deps.fetch = plain;
-    expect((await devicesOf(store.kv, "web", "me")).map((d) => d.endpoint)).toEqual([
-      other.subscription.endpoint,
-    ]);
+    const listed = await box.notify.list("me");
+    expect(listed.ok && listed.devices.map((d) => d.service)).toEqual(["Mozilla"]);
   });
 
   it("tells the chat at once when Telegram refuses what Shipify made (a 400): our bug, in its words", async () => {

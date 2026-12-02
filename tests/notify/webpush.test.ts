@@ -1,6 +1,6 @@
-// Web Push (edge/src/push.ts, ADR 0050): RFC 8291's own example, byte for byte; the sender's
-// signature (VAPID, RFC 8292) checks out with the public key the page subscribes with; only
-// devices on the known push services; and what each answer means.
+// notify's Web Push (notify/src/out/webpush.ts, ADR 0050, ADR 0082 §5): RFC 8291's own example,
+// byte for byte; the sender's signature (VAPID, RFC 8292) checks out with the public key the page
+// subscribes with; only devices on the known push services; and what each answer means.
 import { describe, expect, it } from "vitest";
 import {
   type Device,
@@ -8,10 +8,11 @@ import {
   encrypt,
   type Net,
   type Note,
+  newKey,
   publicKey,
   ring,
   serviceOf,
-} from "../../edge/src/push.ts";
+} from "../../notify/src/out/webpush.ts";
 import { browser, pushKey, pushService } from "./browser.ts";
 
 const bytes = (s: string) => new Uint8Array(Buffer.from(s.replace(/\s+/g, ""), "base64url"));
@@ -127,13 +128,20 @@ describe("deviceOf", () => {
 });
 
 describe("publicKey", () => {
-  it("is the key's public half, 65 bytes; a key that doesn't read has none", () => {
-    const key = pushKey();
-    const pub = bytes(publicKey(key) ?? "");
-    expect(pub.length).toBe(65);
-    expect(pub[0]).toBe(4);
+  it("is the key's public half, 65 bytes; a key that doesn't read has none", async () => {
+    for (const key of [pushKey(), await newKey()]) {
+      const pub = bytes(publicKey(key) ?? "");
+      expect(pub.length).toBe(65);
+      expect(pub[0]).toBe(4);
+    }
     for (const bad of ["", "{}", "not json", JSON.stringify({ kty: "RSA" })])
       expect(publicKey(bad)).toBeUndefined();
+  });
+
+  it("a new key is a different P-256 key each time, its private part inside", async () => {
+    const [a, b] = [JSON.parse(await newKey()), JSON.parse(await newKey())];
+    expect(Object.keys(a).sort()).toEqual(["crv", "d", "kty", "x", "y"]);
+    expect(a.d).not.toBe(b.d);
   });
 });
 

@@ -99,8 +99,9 @@ Linux, or Windows with WSL, plus Node 26, pnpm, git and `gh`.
 
 ## A box
 
-A box runs what the queue hands it. Each slot runs one task at a time, and each slot's agent is
-walled off as its own user. Any free slot on any box takes the next task.
+A box runs what the queue hands it, or GitHub's machine while no box is online (ADR 0083). Each
+slot runs one task at a time, and each slot's agent is walled off as its own user. Any free slot on
+any box takes the next task.
 
 | Where | How |
 |---|---|

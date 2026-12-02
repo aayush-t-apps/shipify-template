@@ -71,6 +71,10 @@
   text-overflow: ellipsis;
   text-decoration: none;
 }
+/* A joined split's Join row (ADR 0085): no link, the same size as a part's. */
+.pt > span {
+  font-size: 0.875rem;
+}
 .pt a:hover {
   text-decoration: underline;
 }

@@ -192,10 +192,12 @@ export function boxFacts(given: Partial<BoxIo> = {}, now = Date.now()): Fact[] {
   if (since) {
     const pkgs = [...new Set(read("/run/reboot-required.pkgs")?.split("\n").filter(Boolean))];
     // box add sets one (box/setup.sh): from setup 21 the box's own timer, which waits until no slot
-    // runs a task; before it, unattended-upgrades' time.
-    const from = read("/etc/systemd/system/shipify-box-restart.timer")?.match(
-      /OnCalendar=\*-\*-\* (\d\d:\d\d)/,
-    )?.[1];
+    // runs a task (shipify-restart; setup 21 named it shipify-box-restart); before it,
+    // unattended-upgrades' time.
+    const timer =
+      read("/etc/systemd/system/shipify-restart.timer") ??
+      read("/etc/systemd/system/shipify-box-restart.timer");
+    const from = timer?.match(/OnCalendar=\*-\*-\* (\d\d:\d\d)/)?.[1];
     const at =
       from ??
       read("/etc/apt/apt.conf.d/52shipify-updates")?.match(
@@ -244,7 +246,8 @@ export function boxFacts(given: Partial<BoxIo> = {}, now = Date.now()): Fact[] {
           "tailscaled.service",
           "cockpit.socket",
         ),
-      );
+        // Setup 21's restart, named as a slot is, isn't one: setup 22 renames it shipify-restart.
+      ).filter((u) => !u.startsWith("shipify-box-restart."));
       for (const u of units) {
         states.push(`${u.replace(/\.service$/, "")} ${ctl("is-active", u).trim()}`);
         // A slot's memory (ADR 0061): the most it has used since it started, and its OOM kills.

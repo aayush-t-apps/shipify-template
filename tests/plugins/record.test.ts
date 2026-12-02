@@ -396,6 +396,34 @@ describe.each(RECORDS)("the record plug-in: $name", ({ make }) => {
     ]);
   });
 
+  it("reads a joined split's parts for its join: each body and its last comments (ADR 0085)", () => {
+    const { record } = make();
+    const label = { name: "sub-task", color: "8250df", description: "A part" };
+    const parts = [
+      { title: "shipify: a field", body: "Part of #12, joined\n\nAdd it.", after: [], waits: [] },
+      { title: "shipify: docs", body: "Part of #12, joined\n\nAnswer only.", after: [], waits: [] },
+    ];
+    expect(record.openParts(12, parts, label)).toEqual([200, 201]);
+    record.comment(200, "a reply");
+    for (const n of [1, 2, 3, 4, 5, 6]) record.comment(201, `reply ${n}`);
+    const read = record.joinRead(12);
+    expect(read.map((p) => [p.number, p.body])).toEqual([
+      [200, "Part of #12, joined\n\nAdd it."],
+      [201, "Part of #12, joined\n\nAnswer only."],
+    ]);
+    expect(read[0]?.comments).toEqual([{ body: "a reply", author: "github-actions[bot]" }]);
+    // The last five, oldest first: a part's closing reply is among them.
+    expect(read[1]?.comments.map((c) => c.body)).toEqual([
+      "reply 2",
+      "reply 3",
+      "reply 4",
+      "reply 5",
+      "reply 6",
+    ]);
+    // A task with no parts reads none.
+    expect(record.joinRead(200)).toEqual([]);
+  });
+
   it("reads when each task closed in one read, the closed ones only (task #779)", () => {
     const { record } = make();
     const issue = (number: number, state: string, over: Record<string, unknown> = {}) => ({

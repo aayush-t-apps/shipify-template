@@ -5,7 +5,7 @@
 // own: the door lets in only a person in SHIPIFY_PEOPLE with an id on the channel, so you get `"web": "me"`. Files sent
 // from it are kept in R2, bound to the Worker as BUCKET by the deploy; this PC only reads
 // the Worker's bindings, with the deploy token from your credentials file. Its notifications
-// (ADR 0050) are signed with a key made here and put on the Worker (WEB_PUSH_KEY), and go to your
+// (ADR 0050) go through notify (ADR 0082), which makes and keeps their key itself, and carry your
 // default channels' alerts too when you have none. Nothing here prints a key.
 //   tsx tools/web/setup.ts page|signin|you|files|notify|open|--check|--remove
 import { openBrowser } from "../../cli/commands/bot.ts";
@@ -14,19 +14,11 @@ import { ghRun, platformRepo } from "../../cli/lib/github.ts";
 import { fetchAgain } from "../../cli/lib/net.ts";
 import { type Person, readPeople } from "../../cli/lib/people.ts";
 import { sourceControl } from "../../cli/lib/providers.ts";
-import {
-  cloudflareMissing,
-  deleteEdgeSecret,
-  edgeOrigin,
-  edgeSecretNames,
-  putEdgeSecret,
-} from "../../edge/setup/worker.ts";
+import { cloudflareMissing, edgeOrigin } from "../../edge/setup/worker.ts";
 import { parseAccess } from "../../edge/src/access.ts";
 import {
   chatUrl,
   filesVerdict,
-  newPushKey,
-  PUSH_KEY,
   sendWithoutWeb,
   sendWithWeb,
   signinVerdict,
@@ -135,28 +127,12 @@ async function files(): Promise<string> {
   return v.line;
 }
 
-/** The Worker's secrets' names, or the step stops with why. */
-function held(): string[] {
-  const missing = cloudflareMissing();
-  if (missing) fail(missing);
-  const names = edgeSecretNames();
-  if (!names.ok) fail(`Couldn't read the edge's secrets: ${names.why}`);
-  return names.ok ? names.names : [];
-}
-
 /**
- * Notifications (ADR 0050): their key, made here and put on the Worker from stdin, never printed or
- * kept anywhere else. Kept on a second run; `--new` makes a new one, and each device subscribes
- * again when it next opens the chat. With no default channels, `web` becomes yours, so alerts,
- * repeats and recipes notify you here too; with some, they stay as they are.
+ * Notifications (ADR 0050): notify (ADR 0082) makes their key and keeps the devices, with nothing
+ * to set up here. With no default channels, `web` becomes yours, so alerts, repeats and recipes
+ * notify you here too; with some, they stay as they are.
  */
 function notify(): string {
-  const renew = process.env.SHIPIFY_RENEW === "1";
-  const had = held().includes(PUSH_KEY);
-  if (!had || renew) {
-    const put = putEdgeSecret(PUSH_KEY, newPushKey());
-    if (!put.ok) fail(`Couldn't put the notifications' key on the edge: ${put.why}`);
-  }
   const send = sendList();
   const next = sendWithWeb(send);
   if (next) setSend(next);
@@ -164,8 +140,7 @@ function notify(): string {
     tell(
       `  Alerts, repeats and recipes go to ${send.join(", ")} (SHIPIFY_SEND), not here. To switch, take them off it (for Telegram: pnpm ship remove telegram --yes), then run this again.`,
     );
-  const key = had && !renew ? "the edge has the key already" : "the edge has a new key";
-  return `notifications are on (${key}): in the chat, Setup → Notifications on this device, on each phone or PC`;
+  return "notifications are ready: in the chat, Setup → Notifications on this device, on each phone or PC";
 }
 
 /** The chat's address, opened here when this terminal is yours. */
@@ -181,32 +156,39 @@ function open(): string {
 
 /**
  * Whether it works, from your PC: the status page, its sign-in over the chat, the file store, and
- * whether notifications have their key.
+ * whether notify answers (the edge's /health says).
  */
 async function check() {
   say(page());
   say(await signin());
   say(await files());
-  say(
-    held().includes(PUSH_KEY)
-      ? "notifications have their key (WEB_PUSH_KEY)"
-      : "notifications are off: pnpm ship add webchat --yes turns them on",
+  say(await notified());
+}
+
+/** notify answers the edge (ADR 0082): its /health says so. */
+async function notified(): Promise<string> {
+  const res = await fetchAgain(`${origin()}/health`).catch((e: Error) =>
+    fail(`The edge didn't answer (${e.message}): check this machine's network, then run it again`),
   );
+  const h = (await res.json().catch(() => ({}))) as { notify?: string };
+  if (h.notify !== "ok")
+    fail(
+      `notifications are off: notify is ${h.notify ?? "unknown"}. Shipify's CI deploys it with the edge (pnpm ship door setup --yes starts it)`,
+    );
+  return "notifications are on: notify answers the edge";
 }
 
 /**
- * Undone: no one writes from the chat, it's off your default channels, and its notifications'
- * key is off the edge (when this PC holds Cloudflare's token). Its files in KV expire by themselves.
+ * Undone: no one writes from the chat, and it's off your default channels. Its devices in notify
+ * go by themselves after 90 days with no notification; its files expire by themselves too.
  */
 function remove() {
   const next = withoutWeb(people());
   if (next) setPeople(next);
   const send = sendWithoutWeb(sendList());
   if (send) setSend(send);
-  const gone = cloudflareMissing() ? undefined : deleteEdgeSecret(PUSH_KEY);
-  if (gone && !gone.ok) fail(`Couldn't take the notifications' key off the edge: ${gone.why}`);
   say(
-    `no one's words come in from the chat now${gone ? ", its notifications' key is off the edge" : ""}; its files in Cloudflare expire by themselves`,
+    "no one's words come in from the chat now; its devices and files in Cloudflare go by themselves",
   );
 }
 

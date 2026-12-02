@@ -63,6 +63,13 @@ export interface RecordFamily {
   above?: RecordAbove;
 }
 
+/** A joined part as its join reads it (ADR 0085): its body, and its newest comments' words. */
+export interface RecordJoined {
+  number: number;
+  body: string;
+  comments: { body: string; author: string }[];
+}
+
 /** A part to open (ADR 0066): its words, and what it waits for. */
 export interface NewPart {
   title: string;
@@ -271,6 +278,11 @@ export interface TaskRecord {
    * or itself and its parts when it has some. None for a task with neither.
    */
   family(n: number): RecordFamily | undefined;
+  /**
+   * A joined split's parts as its join reads them (ADR 0085), in one read: each sub-issue of
+   * `parent` with its body (its brief) and its newest comments, oldest first, with who wrote each.
+   */
+  joinRead(parent: number): RecordJoined[];
   /**
    * Parts opened as sub-issues of `parent` (ADR 0066), each with the label and its blocked-by
    * links: the parent's ids read, the parts made, then the links. A part whose title is one of the

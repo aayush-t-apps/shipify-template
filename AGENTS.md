@@ -1,8 +1,9 @@
 # Shipify: agent guide
 
 This repo is the platform: the `ship` CLI (`cli/`), the edge (`edge/`: the door, the watch and the
-status page), stacks (each project's pipeline among their files, ADR 0048), presets, guides,
-recipes and plans. Core runs the flow and never names a project tool; stacks own those (ADR 0010).
+status page; `notify/`: notifications, ADR 0082), stacks (each project's pipeline among their
+files, ADR 0048), presets, guides, recipes and plans. Core runs the flow and never names a project
+tool; stacks own those (ADR 0010).
 Projects live in `../projects/<id>`, each its own repo with its own `AGENTS.md`. Start with
 `docs/tour.md`, then `docs/design.md`; what's decided is in `docs/adr/`, what's next in
 `docs/roadmap.md`, and gotchas in `docs/troubleshooting.md`.
@@ -35,16 +36,17 @@ Projects live in `../projects/<id>`, each its own repo with its own `AGENTS.md`.
 | CI failing | `playbooks/fix-ci.md` |
 | several things at once | `playbooks/parallel-work.md` |
 | a task (an issue in shipify, run on a box) | `playbooks/task.md`: unattended; you only think. Commit in your clone, ask for the rest in `result.json`, never push or merge, stop at every approval |
-| a box, the bot, or tasks not running | `docs/box-setup.md` (the agents' containers: "Containers: the lab", ADR 0064) · `pnpm ship box add [<user@host>]` (no target: this PC; show it, then `--yes`) · any machine: `box/here.sh` (`curl -fsSL …/releases/latest/download/here.sh \| bash`, ADR 0055) · Docker: `compose.yml`, `box/Dockerfile`, `box/container.sh` (ADR 0056) · `pnpm ship box list` · `pnpm ship box status` · `pnpm ship doctor` · `pnpm ship bot` |
+| a box, the bot, or tasks not running | `docs/box-setup.md` (the agents' containers: "Containers: the lab", ADR 0064) · `pnpm ship box add [<user@host>]` (no target: this PC; show it, then `--yes`) · any machine: `box/here.sh` (`curl -fsSL …/releases/latest/download/here.sh \| bash`, ADR 0055) · Docker: `compose.yml`, `box/Dockerfile`, `box/container.sh` (ADR 0056) · `pnpm ship box list` · `pnpm ship box status` · `pnpm ship doctor` · `pnpm ship bot` · no box online: GitHub's machines take tasks (ADR 0083, `docs/box-setup.md`) |
 | which repos Shipify works on, or a repo on another account (a company's org, your user): the repos App | `/repos` · `docs/tasks.md` ("Which repos") · `docs/setup.md` ("Another account: the repos App") · `pnpm ship bot repos` · `pnpm ship bot repos <account>` (show it, then `--yes`; `--remove`) · ADR 0045 |
 | setup, tokens, secrets | `pnpm ship setup` (each step checked, the next one named) · one step, add-ons too: `pnpm ship setup <step> [--new]` (`--new` asks its key again: `setup agent --new` renews the agent's login) · `docs/setup.md` (never print or ask for a value) · every setting: `docs/settings.md`, made from one list (`cli/lib/settings.ts`; a new one goes on the core's, the edge's or its plug-in's file, then `pnpm vitest run tests/settings.test.ts -u`) |
 | a tool (Notion, …), or adding one | `docs/tools.md` · `pnpm ship tools list\|check` · `pnpm ship add <name>` (show it, then `--yes`; `--new` for a new key) · `pnpm ship remove <name>` · a call with no `yes`: a `pre` form in `tools.json`, its target fixed · a routine that writes: its recipe and its form in one PR (`skills/notion`, ADR 0049) |
 | a plug-in (a tool, a channel, a stack, an agent, a check, a recipe) | `docs/plug-ins.md` · `plugins/README.md` · `pnpm ship plugins` · `pnpm ship selftest` · each kind's conformance test, and `tests/architecture.test.ts` (a plug-in imports only its contract) |
 | an agent: its model, effort, run details, or adding one | `docs/agents.md` · `executors.json` · `cli/lib/agents/` |
 | the watch, the status task, a box offline, an app failing | `docs/watch.md` · `edge/` · `.github/workflows/watch.yml` · `cli/commands/watch.ts` |
+| notifications now or at a set time (notify), for Shipify or an app | `notify/` (its own Worker, `shipify-notify`: no public address, imports nothing of Shipify's) · `notify/src/api.ts` (its calls, the two ways in: `Notify` for the edge, `Page` for an app's pages) · `tests/notify/` · an app's `notify` option: `stacks/_cloudflare/notify.md` · CI deploys it before the edge (`.github/workflows/ci.yml`) · ADR 0082 |
 | task, repeat, recipe or check: which one, or writing one | the table in `README.md` ("Task, repeat, recipe or check?") · `docs/tasks.md` · a check: `checks/<name>.mjs`, from `checks/example.mjs`, in a PR (`checks/README.md`) · a recipe: `recipes/<name>.md`, from `recipes/examples/`, in a PR (`docs/recipes.md`) |
 | the status page | `docs/door.md` ("The status page") · `pnpm ship door page` (show it, then `--yes`) · `edge/src/page.ts` |
-| Telegram, the web chat, or another channel | `docs/channels.md` · `pnpm ship add telegram` / `pnpm ship add webchat` (show it, then `--yes`) · `pnpm ship selftest chat` · the web chat's code: `edge/src/web/`, `edge/public/admin/chat/` (its service worker `sw.js`; its parts loaded when needed, `workspace.js` and `setup.js`, ADR 0065, and `desk.js` (on the first screen), `project.js`, `export.js`, `repeat.js`, `library.js`, `find.js`, `draw.js`, `attach.js` and their styles, ADR 0069; its files in R2: `edge/src/store.ts`; its diagram frame: `edge/public/draw/`), `edge/src/channels/web.ts`, its notifications `edge/src/push.ts` · every word, task and release works the same from a chat; only merges stay on GitHub, and taking an app down, bringing it back or a rollback (`AT_ONCE`) run from a chat only after your Yes (ADR 0049) · a new chat: an adapter in `edge/src/channels/` (`plugins/_template/channel/`) |
+| Telegram, the web chat, or another channel | `docs/channels.md` · `pnpm ship add telegram` / `pnpm ship add webchat` (show it, then `--yes`) · `pnpm ship selftest chat` · the web chat's code: `edge/src/web/`, `edge/public/admin/chat/` (its service worker `sw.js`; its parts loaded when needed, `workspace.js` and `setup.js`, ADR 0065, and `desk.js` (on the first screen), `project.js`, `export.js`, `repeat.js`, `library.js`, `find.js`, `draw.js`, `attach.js` and their styles, ADR 0069; its files in R2: `edge/src/store.ts`; its diagram frame: `edge/public/draw/`), `edge/src/channels/web.ts`, its notifications through notify (`notify/`, ADR 0082) · every word, task and release works the same from a chat; only merges stay on GitHub, and taking an app down, bringing it back or a rollback (`AT_ONCE`) run from a chat only after your Yes (ADR 0049) · a new chat: an adapter in `edge/src/channels/` (`plugins/_template/channel/`) |
 | what anyone can ask | `intents.json` (six intents, chat commands, fixed words) · `cli/kernel/words.ts` · `docs/tasks.md` |
 | the notebook | `docs/notebook.md` · `pnpm ship notebook` (on a box) · `remember: …` and `forget: …` (no agent, from any channel), or notes in a run's `result.json` · a repo's own notes: `remember <repo>: …`, read only by runs on that repo · `/notebook` · a way of working is a skill PR, not a note |
 | a project you make, its pages, Inbox and Journal (the Library) | `docs/knowledge.md` (the loop) · `project: <name>`, `add <name>: …`, `jot: …` (the door saves them, no agent: `edge/src/capture.ts`) · a run's `pages` and the Log (`cli/commands/task/notebook.ts`) · Keep on page and "check the project" (`cli/kernel/projects.ts`) · a project's next step and Find by meaning (`edge/src/web/reads.ts`) · `clean start` (`cli/kernel/decide.ts`, `cli/commands/task/sweep.ts`) · `skills/knowledge` · ADR 0069, ADR 0070 |
@@ -101,8 +103,9 @@ The owner's rules, for every change here:
   PR linked to its task.
 - **Two planes, and a box knows nothing** (ADR 0019, ADR 0031): GitHub keeps the record and the
   queue; the edge's door writes your words onto tasks and copies replies out; the watch only reads
-  and rings labels; a box runs what the queue hands it; the agent only thinks, as its own user. A
-  new duty for the watch is one more line in its check, never a new part.
+  and rings labels; a box runs what the queue hands it, or GitHub's machine while no box is online
+  (ADR 0083); the agent only thinks, as its own user. A new duty for the watch is one more line in
+  its check, never a new part.
 - **A big change is planned first:** an ADR in a PR the owner merges, then the build.
 - **Start from a fresh `main`.** Pull it (`git pull --ff-only`) before a new branch, worktree or
   task; a branch catches up with `pnpm ship refresh <p>`.

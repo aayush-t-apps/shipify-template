@@ -1,9 +1,9 @@
-// Web Push (ADR 0050): one notification to one device, by the standards alone. The message is
-// RFC 8030's, encrypted end to end as RFC 8291 says (aes128gcm), and signed as the sender by
-// VAPID (RFC 8292), all on WebCrypto, with no dependency. It knows nothing of Shipify: a chat read
-// in place (channels/web.ts) says what a notification says, and keeps the devices. Its key is a
-// P-256 private key as a JWK, its public half inside (`WEB_PUSH_KEY`, made by `ship add webchat`).
-// Plain web code: no Workers types, and no import.
+// notify's way out by Web Push (ADR 0050, ADR 0082 §5): one notification to one device, by the
+// standards alone. The message is RFC 8030's, encrypted end to end as RFC 8291 says (aes128gcm),
+// and signed as the sender by VAPID (RFC 8292), all on WebCrypto, with no dependency. It knows
+// nothing of the apps: the outbox (../outbox.ts) says what a notification says, and keeps the
+// devices. Its key is a P-256 private key as a JWK, its public half inside: each app's own, made by
+// newKey and kept in that app's object. Plain web code: no Workers types, and no import.
 
 /** A device that takes notifications: a browser's subscription, checked (deviceOf). */
 export interface Device {
@@ -28,8 +28,18 @@ export interface Note {
     /** One per tag: a newer one replaces the older (and, said once more, the push service's Topic). */
     tag: string;
     renotify?: boolean;
+    /** No sound and no vibration. */
+    silent?: boolean;
     lang?: string;
+    /** The app's logo, the status bar's one-colour icon, a large picture: https addresses. */
+    icon?: string;
+    badge?: string;
+    image?: string;
+    /** Up to two buttons: each opens its address, or the app's service worker acts on it. */
+    actions?: { action: string; title: string; navigate?: string }[];
   };
+  /** The app's service worker shows it, even where the browser could alone: its buttons act. */
+  mutable?: true;
 }
 
 /** The outside world it needs: the edge's Deps fits it. */
@@ -57,7 +67,7 @@ const SERVICES: [string, RegExp][] = [
 const MOST_ADDRESS = 2_000;
 const B64URL = /^[A-Za-z0-9_-]+={0,2}$/;
 /** A push service takes a body of 4,096 bytes; the record's head and tag take 86 and 17. */
-const MOST_PLAIN = 4_096 - 86 - 17;
+export const MOST_PLAIN = 4_096 - 86 - 17;
 /** A message waits a day for a device that's off; a signature is good for 12 hours. */
 const TTL_S = 86_400;
 const SIGNED_S = 12 * 3_600;
@@ -131,6 +141,16 @@ function jwkOf(key: string): Jwk | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** A new key: P-256, as a JWK holding its public half too. */
+export async function newKey(): Promise<string> {
+  const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const k = (await crypto.subtle.exportKey("jwk", pair.privateKey)) as JsonWebKey;
+  return JSON.stringify({ kty: "EC", crv: "P-256", x: k.x, y: k.y, d: k.d });
 }
 
 /** The key's public half, base64url (65 bytes, uncompressed): the page subscribes with it. */
@@ -249,7 +269,7 @@ export async function ring(
         "content-encoding": "aes128gcm",
         "content-type": "application/octet-stream",
         ttl: String(TTL_S),
-        // Each is a reply you asked for: a dozing phone holds a normal one back.
+        // Each is one its person asked for: a dozing phone holds a normal one back.
         urgency: "high",
         // A newer one for the same tag replaces one not yet delivered.
         ...(/^[A-Za-z0-9_-]{1,32}$/.test(tag) ? { topic: tag } : {}),

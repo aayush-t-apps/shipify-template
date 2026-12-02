@@ -12,7 +12,8 @@ inside its limits):
 | `do` | `env.COUNTER` (`DurableObjectNamespace`), a starter to rename | live state and WebSockets: one object per room, chat or counter, each with its own SQLite | 100,000 requests and 13,000 GB-s a day, 5 GB stored; SQLite only; no PR previews |
 
 Over a daily limit, calls fail until 00:00 UTC. Pick the smaller one that does the job; an app can
-have all four.
+have all four. A fifth option, `notify`, isn't storage: it rings a phone now or at a set time
+(`notify.md`, ADR 0082).
 
 ## A new app
 

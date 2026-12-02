@@ -60,3 +60,13 @@
 - **Ask:** make a change in a task and ask for its PR.
 - **Without it:** the agent read "run the FULL command" as the whole suite and ran the box's full set itself (22 minutes on a busy box). The box then ran the same set again before the PR (19 minutes), and the other runs on the box slowed down.
 - **Done well:** run the test files the change touches, the quick checks and `ship pr --check`; the box runs the full set once.
+
+### 11. A merge promised from the kind asked for
+- **Ask:** "what happens when I merge it?" about a `part-of` PR on a task that repeats.
+- **Without it:** the run said the merge would keep the task open, from the kind it asked for. The box had written "Closes" in the PR's footer, so the merge would close the task and pause its repeat.
+- **Done well:** read the footer on GitHub ("Closes" or "Part of") before you say what the merge does.
+
+### 12. The core's rule tests left out
+- **Ask:** make a change in the core's folders and ask for its PR.
+- **Without it:** the run ran only the tests of the files it changed. `tests/core.test.ts` then refused a word in a comment.
+- **Done well:** run `tests/core.test.ts` and `tests/architecture.test.ts` too, as tests the change touches.

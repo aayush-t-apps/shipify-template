@@ -1,9 +1,10 @@
 // The edge (ADR 0031): Shipify's door and watch, one Worker on Cloudflare's free plan. ci.yml's
 // `edge` job deploys it after its checks, at its free workers.dev address and, when you have a
 // domain, shipify.<APPS_DOMAIN> (a custom domain: --domain), with GIT_SHA and the plain values from shipify's
-// variables (--var). Its secrets (SHIPIFY_DOOR_APP_KEY, TELEGRAM_TOKEN, TELEGRAM_SECRET,
-// WEB_PUSH_KEY) are set from your PC with `wrangler secret put` by `ship door setup`, `ship add
-// telegram` and `ship add webchat`; a deploy never sends or deletes them.
+// variables (--var). Its secrets (SHIPIFY_DOOR_APP_KEY, TELEGRAM_TOKEN, TELEGRAM_SECRET) are set
+// from your PC with `wrangler secret put` by `ship door setup` and `ship add telegram`; a deploy
+// never sends or deletes them. The web chat's notifications go through notify (ADR 0082), which
+// the same job deploys first.
 {
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "shipify",
@@ -35,8 +36,18 @@
   },
   // Its files, in R2 (ADR 0069): kept as long as their chat. Not `shipify-files`: that's the branch.
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "shipify-web-files" }],
-  // Model picks and devices only (its files moved to R2). The binding keeps its name: a new one
-  // would make the deploy create an empty namespace, and both would go.
+  // Model picks only (its files moved to R2, its devices to notify). The binding keeps its name: a
+  // new one would make the deploy create an empty namespace, and both would go.
   "kv_namespaces": [{ "binding": "FILES" }],
+  // notify (ADR 0082, notify/): the web chat's notifications, by its way in for a caller with a
+  // sign-in, as the app `shipify`. A deploy fails while notify isn't there: ci.yml deploys it first.
+  "services": [
+    {
+      "binding": "NOTIFY",
+      "service": "shipify-notify",
+      "entrypoint": "Notify",
+      "props": { "app": "shipify" }
+    }
+  ],
   "vars": { "GIT_SHA": "dev" }
 }

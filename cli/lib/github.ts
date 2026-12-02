@@ -704,6 +704,27 @@ export function githubRecord(opts: RecordOpts = {}): TaskRecord {
         ...(above ? { above: aboveOf(above) } : {}),
       };
     },
+    joinRead(n) {
+      // One read for the join (ADR 0085): each part's body and its last few comments.
+      type Node = {
+        number: number;
+        body: string | null;
+        comments?: { nodes: { body: string | null; author: GqlActor }[] };
+      };
+      const i = graphql<{ repository?: { issue?: { subIssues?: { nodes: Node[] } } | null } }>(
+        `query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) { issue(number: $n) { subIssues(first: 100) { nodes { number body comments(last: ${JOIN_COMMENTS}) { nodes { body author { login __typename } } } } } } } }`,
+        {},
+        { n },
+      ).repository?.issue;
+      return (i?.subIssues?.nodes ?? []).map((p) => ({
+        number: p.number,
+        body: p.body ?? "",
+        comments: (p.comments?.nodes ?? []).map((c) => ({
+          body: c.body ?? "",
+          author: login(c.author) ?? "",
+        })),
+      }));
+    },
     openParts(parent, parts, label) {
       // One read: the repo's, the label's and the parent's ids, and its parts already there.
       type Ids = {
@@ -927,6 +948,8 @@ export function githubRecord(opts: RecordOpts = {}): TaskRecord {
  * GitHub allows a parent (ADR 0069: a project's chats).
  */
 const ABOVE = "number title body state labels(first: 20) { nodes { name } }";
+/** The comments a join reads of each part (ADR 0085): its closing reply is among the last few. */
+const JOIN_COMMENTS = 5;
 const FAMILY = `${ABOVE} subIssues(first: 100) { nodes { number title state stateReason labels(first: 20) { nodes { name } } blockedBy(first: 20) { nodes { number state stateReason } } closedByPullRequestsReferences(first: 1, includeClosedPrs: false) { nodes { url } } } }`;
 type GqlAbove = {
   number: number;

@@ -1,0 +1,22 @@
+// notify (ADR 0082): notifications now or at a set time, for Shipify and any app, one Worker on
+// Cloudflare's free plan. ci.yml's `edge` job deploys it before the edge, which binds to it. It
+// has no public address and no secret: only a Worker with a service binding to it calls it, and
+// each app's Durable Object makes and keeps that app's own key.
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "shipify-notify",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-01",
+  // Only a service binding reaches it: no workers.dev address, no previews, no routes.
+  "workers_dev": false,
+  "preview_urls": false,
+  // Its own log lines only (box.ts): counts and push services' answers, never words or addresses.
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": { "enabled": true, "invocation_logs": false }
+  },
+  // One box per app, each with its own SQLite and one alarm. Classes only add (ADR 0068).
+  "durable_objects": { "bindings": [{ "name": "OUTBOX", "class_name": "Outbox" }] },
+  "exports": { "Outbox": { "type": "durable-object", "storage": "sqlite" } }
+}

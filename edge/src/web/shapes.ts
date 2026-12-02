@@ -67,10 +67,18 @@ export const Running = z.object({
   queued: z.boolean(),
 });
 
+/**
+ * Where runs go while no box is online (ADR 0083): `on`, GitHub's machines take them; `asked`, the
+ * switch to them is on its way (Shipify asked for it in the last 10 minutes). None: they wait.
+ */
+export const Backup = z.enum(["on", "asked"]);
+
 export const List = z.object({
   v: z.literal(1),
   version: z.string(),
   boxes: z.array(Box),
+  /** Where runs go while no box is online (`Backup`). Not in a guest's. */
+  backup: Backup.optional(),
   running: z.array(Running),
   tasks: z.array(Row),
   /** Open tasks (the default), or the closed ones (`?closed=1`), which carry only their tasks. */
@@ -178,6 +186,8 @@ export const Thread = z.object({
     started: z.literal(true).optional(),
     /** A split task's parts, in order: its Plan card. None when GitHub's read failed. */
     plan: z.array(Part).max(100).optional(),
+    /** A joined split (ADR 0085): its parts run and the join waits, or the join run started. */
+    join: z.enum(["waits", "ran"]).optional(),
     /**
      * A project you made (ADR 0069): its chats (no Plan card) and its pages; its main page's Now,
      * and its one next step (ADR 0070).
@@ -274,7 +284,7 @@ export const Menu = z.object({
   apps: z.array(z.object({ id: z.string(), url, failing: z.boolean(), paused: z.boolean() })),
   commands: z.array(z.tuple([z.string(), z.string()])),
   files: z.object({ on: z.boolean(), most: z.number(), bytes: z.number() }),
-  /** Notifications (ADR 0050), when the edge has its key and a store: the key to subscribe with. */
+  /** Notifications (ADR 0050), when notify answers (ADR 0082): the key to subscribe with. */
   notifications: z.object({ key: z.string() }).optional(),
   /** The most characters a message may have (SendBody's words). */
   chars: z.number(),
@@ -468,6 +478,8 @@ export const Setup = z.object({
       console: url.optional(),
     }),
   ),
+  /** Where runs go while no box is online (`Backup`). */
+  backup: Backup.optional(),
   /** The watch: when it last looked, when the next repeat is due, and the newest events. */
   watch: z.object({
     last: iso.optional(),
@@ -494,7 +506,7 @@ export const Setup = z.object({
   ),
   keyDates: z.array(z.object({ name: z.string(), date: z.string() })),
   links: z.object({ variables: url, actions: url, issues: url }),
-  /** The devices the web chat notifies (ADR 0050), when it has the key. */
+  /** The devices the web chat notifies (ADR 0050), when notify answers (ADR 0082). */
   devices: z.array(DeviceSeen).optional(),
   /**
    * Setup → Guests (ADR 0071): on once the guests' Access audience is saved; the link to send; each
@@ -546,6 +558,11 @@ export const Sent = z.object({
   text: z.string(),
   /** The task your words were written onto; none for an answer at once. */
   task: z.number().optional(),
+  /**
+   * The door's line after its "Got it" on a task, while no box is online: where your words run
+   * (ADR 0083). The page shows it in the thread; the "Got it" itself it says as "Sent · #190".
+   */
+  note: z.string().optional(),
 });
 
 export const Uploaded = z.object({
@@ -584,7 +601,7 @@ export const MOST_CHARS = 16_000;
 /** A send: what the page posts to `…/api/send`. */
 /**
  * Notifications on this device, or off (`…/api/push`): the browser's subscription to keep, or the
- * address of one to drop (push.ts checks each).
+ * address of one to drop (notify checks each, ADR 0082).
  */
 export const PushBody = z.union([
   z.object({ on: z.unknown() }).strict(),

@@ -1,7 +1,8 @@
 // A run's steps (ADR 0031), one command each, called by task.yml's run job in order:
 //   ship run task <n>     read the task once, for plan; output: its account (ADR 0045)
-//   ship run plan <n>     decide; write `working` first; outputs: do, profile, repos, account
-//   ship run think <n>    the agent (or a check), as the slot's own user; skipped when not needed
+//   ship run plan <n>     decide; outputs: do, profile, repos, account; 👀 on a run with no agent
+//   ship run think <n>    👀 and `working` on as it starts (ADR 0081); the agent (or a check), as
+//                         the slot's own user; skipped when not needed
 //   ship run decide <n>   its result into writes; outputs what to mint: repo, act, workflows, files
 //   ship run apply <n>    make the writes, save the status, tell the door
 //   ship run github <n>   the github job's pending work: a merged plan's repo and keys, an operation,
@@ -36,10 +37,10 @@ import {
 import { accountOf } from "../lib/accounts.ts";
 import { installAgent } from "../lib/agent-install.ts";
 import { adapterOf, loginOf } from "../lib/agents.ts";
-import { callsSoFar } from "../lib/exec.ts";
+import { callsSoFar, type LapClock, lapClock, logLine, seconds } from "../lib/exec.ts";
 import { ghRun, platformRepo, readsSeen, repoOfPr } from "../lib/github.ts";
 import { sourceControl } from "../lib/providers.ts";
-import { onBox } from "../lib/sandbox.ts";
+import { onBox, onGitHubMachine } from "../lib/sandbox.ts";
 import { scannedIn } from "../lib/secret-scan.ts";
 import { type Result, ShipError } from "../lib/output.ts";
 import type { RecordComment, RecordWrite } from "../lib/plugins/record.ts";
@@ -106,31 +107,19 @@ const load = <T>(n: number, name: string): T | undefined =>
  */
 export function stepLine(step: string, ms: number): string {
   const calls = callsSoFar();
-  const secs = (x: number) => `${Math.round(x / 100) / 10} s`;
-  const one = (c: { name: string; ms: number }) => `${c.name} ${secs(c.ms)}`;
+  const one = (c: { name: string; ms: number }) => `${c.name} ${seconds(c.ms)}`;
   return [
-    `${step} ${secs(ms)}`,
+    `${step} ${seconds(ms)}`,
     calls.length
-      ? `${calls.length} gh call${calls.length === 1 ? "" : "s"}, ${secs(
+      ? `${calls.length} gh call${calls.length === 1 ? "" : "s"}, ${seconds(
           calls.reduce((a, c) => a + c.ms, 0),
         )} (${calls.map(one).join(", ")})`
       : "no gh calls",
   ].join(" · ");
 }
 
-/**
- * A step's timing line, where it's read: the job's log, which GitHub's API reads (`gh run view
- * --log`), and the run's summary, which people read. Only a measure: a log or a summary it can't
- * write never hides the step's own outcome.
- */
-export function logStep(step: string, ms: number): void {
-  const line = stepLine(step, ms);
-  try {
-    process.stderr.write(`  · ${line}\n`);
-    const summary = process.env.GITHUB_STEP_SUMMARY;
-    if (summary) appendFileSync(summary, `\n${line}\n`);
-  } catch {}
-}
+/** A step's timing line, where B0's lines are read (`logLine`). */
+export const logStep = (step: string, ms: number): void => logLine(stepLine(step, ms));
 
 /** One word of a step's output: a name from a fixed list, or a project's id. */
 const WORD = "[a-z][a-z0-9_-]{0,40}";
@@ -138,6 +127,8 @@ const WORD = "[a-z][a-z0-9_-]{0,40}";
 const REPO = "[A-Za-z0-9._-]{1,100}";
 /** A secret's name, as executors.json says it. */
 const SECRET = "[A-Z][A-Z0-9_]{0,60}";
+/** An agent's install in the tool cache, as executors.json says it: `<dir>/<version>`. */
+const CACHED = "[a-z][a-z0-9_-]{0,40}/[0-9A-Za-z][0-9A-Za-z._-]{0,40}";
 /** An account's login (ADR 0045), as `accounts.ts` reads them. */
 const ACCOUNT = LOGIN.source.replace(/^\^|\$$/g, "");
 /** A step's output for the workflow: a plain word, or a list of them (plan's `repos`: repo names),
@@ -266,6 +257,16 @@ export function agentOf(p: Plan): { agent: string; login: string; renews?: boole
   };
 }
 
+/**
+ * Where an agent's install lives in the tool cache, `<dir>/<version>` (lib/agent-install.ts): on
+ * GitHub's machine, task.yml keeps it in Actions' cache by that path, one entry a pin (ADR 0083).
+ * Empty with no agent, or one with no install.
+ */
+export function agentCache(agent: string): string {
+  const i = agent ? executors()[agent]?.install : undefined;
+  return i ? `${i.dir ?? agent}/${i.version}` : "";
+}
+
 /** The run's profile for task.yml: a check alone needs no agent on the box; one the agent follows
  * (a recipe's, a repeat that thinks on a change) does. */
 export const profileOf = (p: Plan) =>
@@ -310,6 +311,8 @@ export async function runPlan(n: number): Promise<Result> {
   output("account_repos", accountRepos(s, p), REPO);
   const { agent, login, renews } = agentOf(p);
   output("agent", agent);
+  // Where its install lives in the tool cache, for GitHub's machine's cache of it (ADR 0083).
+  output("agent_cache", agentCache(agent), CACHED);
   output("login", login, SECRET);
   // Its agent renews its login in the run (ADR 0074): the job writes it back after (`run renew`).
   output("renews", renews ? "yes" : "");
@@ -317,12 +320,17 @@ export async function runPlan(n: number): Promise<Result> {
     log.info("run.plan.nothing", { why: p.why });
     return { command: "run plan", status: "skipped", summary: `task #${n}: ${p.why}` };
   }
-  await marked(n, s, p);
+  // A think's marks go on as its step starts, while it gets ready, as a stay's turn's do (ADR 0081):
+  // plan's step ends sooner, and so does the wait for the reply.
+  if (p.do !== "think") await marked(n, s, p);
   log.info("run.plan.decided", { do: p.do, why: p.why });
   return { command: "run plan", status: "succeeded", summary: `task #${n}: ${p.why}` };
 }
 
-/** What plan marks on the task as it starts: 👀 on what it read, `working` on a think. */
+/**
+ * What a run marks on the task as it starts: 👀 on what it read, and `working` on a think. Plan's
+ * step marks a run with no agent; a think marks itself (`whileMarked`).
+ */
 async function marked(n: number, s: Snapshot, p: Plan): Promise<void> {
   // `stuck` comes off (this run takes the task on again), 👀 goes on what this run read, and a
   // think says `working` — all together, one write each (ADR 0051 B3).
@@ -354,6 +362,27 @@ async function marked(n: number, s: Snapshot, p: Plan): Promise<void> {
   } else await rec().together(alongside);
   // Saved after the writes, so apply reads the status comment's id from here (ADR 0051 B2).
   save(n, "plan", { s, p });
+}
+
+/**
+ * A think with its marks put on alongside (ADR 0081): a run's think step, and a stay's turn. The
+ * marks are done before it ends or fails, so a `working` never comes after its failure. Marks GitHub
+ * refused are only a warning: the answer matters more, and apply saves the status after it.
+ */
+async function whileMarked<T>(n: number, s: Snapshot, p: Plan, work: () => Promise<T>): Promise<T> {
+  const marks = marked(n, s, p).then(
+    () => undefined,
+    (e: unknown) => maskSecrets(errorLine(e)),
+  );
+  try {
+    return await work();
+  } finally {
+    const refused = await marks;
+    if (refused !== undefined)
+      process.stderr.write(
+        `::warning::the task's marks (👀, working) weren't written: ${refused}\n`,
+      );
+  }
 }
 
 /** A chat's files from one place in it: what was sent, or what a run made (`made`). */
@@ -446,25 +475,39 @@ async function chatFiles(n: number, from: ChatFiles[]): Promise<string[]> {
   ];
 }
 
-export async function runThinkStep(
-  n: number,
-  stay: {
-    resume?: string;
-    /** What the resumed session had counted when its last ask ended: this turn counts only what's new. */
-    used?: ThinkMeta["used"];
-    minutes?: number;
-    record?: TaskRecord;
-    /** Each read of your words since plan's, newest last: a stay's decide takes the newest. */
-    heard?: (said: Said[]) => void;
-  } = {},
-): Promise<Result> {
+/** What a stay's turn hands its think (ADR 0057); a run's think step gets none of it. */
+interface StayTurn {
+  resume?: string;
+  /** What the resumed session had counted when its last ask ended: this turn counts only what's new. */
+  used?: ThinkMeta["used"];
+  minutes?: number;
+  record?: TaskRecord;
+  /** Each read of your words since plan's, newest last: a stay's decide takes the newest. */
+  heard?: (said: Said[]) => void;
+}
+
+export async function runThinkStep(n: number, stay: StayTurn = {}): Promise<Result> {
   const saved = load<{ s: Snapshot; p: Plan }>(n, "plan");
-  if (saved?.p.do !== "think")
+  const p = saved?.p;
+  if (!saved || p?.do !== "think")
     return {
       command: "run think",
       status: "skipped",
       summary: `task #${n}: nothing to think about`,
     };
+  const { s } = saved;
+  // A stay's turn put its marks on itself; a run's go on now, while it gets ready (ADR 0081).
+  if (stay.resume) return thought(n, { s, p }, stay);
+  return whileMarked(n, s, p, () => thought(n, { s, p }, stay, lapClock("think's start-up")));
+}
+
+/** Think's step, once its marks are under way: `clock` times a run's start-up (ADR 0081). */
+async function thought(
+  n: number,
+  saved: { s: Snapshot; p: Extract<Plan, { do: "think" }> },
+  stay: StayTurn,
+  clock?: LapClock,
+): Promise<Result> {
   // The owner's pasted images and linked files, fetched now (their links last minutes) for the agent.
   const { s } = saved;
   const words = new Set(
@@ -494,7 +537,10 @@ export async function runThinkStep(
     ...(given.videos
       ? [`${given.videos} video(s) were attached, which no box can read: say so in your reply.`]
       : []),
+    // A backup run (ADR 0083): no lab there, and no stay after its answer.
+    ...(onGitHubMachine() ? [BACKUP_NOTE] : []),
   ];
+  clock?.lap("files");
   // What you write while it works: comments since the plan read the task (a minute's margin; think
   // keeps those after the newest it had), read for your `stop` and before it answers. Each read asks
   // only for what changed since the last (an ETag read: free when nothing did).
@@ -521,6 +567,7 @@ export async function runThinkStep(
     // A stay's turn: its session, and what that had counted (`used`), so the turn counts only what
     // it adds (an agent that counts from the session's start).
     ...resume,
+    ...(clock ? { clock } : {}),
     // The files on words it takes in before it answers, fetched as the first ones were.
     fetch: async (said) => [
       ...(await chatFiles(
@@ -541,6 +588,10 @@ export async function runThinkStep(
   return { command: "run think", status: "succeeded", summary: `task #${n}: thought` };
 }
 
+/** What a backup run's agent is told (ADR 0083, 0084): where it is, and what it has not. */
+export const BACKUP_NOTE =
+  "This run is on GitHub's machine (no box was online): no containers (`docker` and `podman` don't work here), and no stay after your answer. Leave a test that needs a container to CI or a box, and say so in your reply. The disk is read-only to you but for your run's folder, your home, /tmp and /var/tmp: install into the project or your home, never system-wide.";
+
 /** A read key's life: GitHub's App tokens last an hour. */
 const KEY_MINUTES = 60;
 /** Decide and apply after think or a stay (a clone, a push, the PR, the replies), with room. */
@@ -554,12 +605,15 @@ const APPLY_MINUTES = 15;
 export const keyRunsOut = (since: number, more = 0, now = Date.now()) =>
   !Number.isFinite(since) || (now - since) / 60_000 + more + APPLY_MINUTES > KEY_MINUTES;
 
-/** Whether the finish has a PR to bring up to date: a work run of yours that asks one, with commits. */
+/**
+ * Whether the finish has a PR to bring up to date: a work run of yours that asks one, with commits.
+ * Never a joined part's (ADR 0085): it opens no PR, and the join merges main once.
+ */
 function finishes(k: Think, t: ThinkOut): boolean {
   const path = join(t.out, "result.json");
   const result = readResult(existsSync(path) ? readFileSync(path, "utf8") : undefined);
   const asks = !("error" in result) && result.state !== "failed" && result.pr?.kind !== "publish";
-  const mine = k.profile === "work" && k.project && !k.ownRules && !k.account;
+  const mine = k.profile === "work" && k.project && !k.ownRules && !k.account && !k.joined;
   return Boolean(mine && asks && result.pr && t.meta.commits && !t.meta.firstPush);
 }
 
@@ -723,8 +777,10 @@ export async function runDecide(n: number): Promise<Result> {
     return { command: "run decide", status: "skipped", summary: `task #${n}: nothing to decide` };
   const { s, p, d, meta } = got;
   // A run that stays after its answer (ADR 0057): `staying` goes on before the answer, so your next
-  // words, from any chat, start no run of their own while it does.
-  const stays = staysAfter(s, p, d, meta, stayMinutes(process.env.SHIPIFY_STAY));
+  // words, from any chat, start no run of their own while it does. Never on GitHub's machine (ADR
+  // 0083), which bills every idle minute: your next words start a new run.
+  const stays =
+    !onGitHubMachine() && staysAfter(s, p, d, meta, stayMinutes(process.env.SHIPIFY_STAY));
   if (stays) {
     d.writes = [{ w: "labels", add: [STAYING_LABEL] }, ...d.writes];
     save(n, "decided", d);
@@ -848,7 +904,8 @@ export async function runStay(n: number): Promise<Result> {
     },
     async turn(minutes: number): Promise<Turn> {
       waits = false;
-      const clock = turnClock();
+      // Where a turn's time went (ADR 0057): each phase, with the gh calls it made.
+      const clock = lapClock("stay turn");
       const record = readRecord(n);
       // Closed meanwhile: a normal run says what your words on a closed task do.
       if (record.issue.state === "closed") return "handover";
@@ -864,16 +921,10 @@ export async function runStay(n: number): Promise<Result> {
       // 👀 and `working` go on as the agent starts, not before it (2–3 s of writes): think reads
       // the plan saved now, decide the one the marks save (the status comment's id, the labels).
       save(n, "plan", { s, p });
-      const marks = marked(n, s, p).then(
-        () => undefined,
-        (e: unknown) => e,
-      );
       // One read of the task a turn, and one of your words as it answers (ADR 0057): decide takes
       // that newest, apply the turn's. Words after it are the next turn's, which the stay answers.
       let heard: Said[] | undefined;
-      // The marks are done before the turn goes on or fails: never a `working` after its failure.
-      let refused: unknown;
-      try {
+      await whileMarked(n, s, p, async () => {
         if (p.do === "think")
           await runThinkStep(n, {
             resume: session,
@@ -884,10 +935,7 @@ export async function runStay(n: number): Promise<Result> {
               heard = said;
             },
           });
-      } finally {
-        refused = await marks;
-      }
-      if (refused) throw refused;
+      });
       // A think's lap holds its marks' writes too: they went at the same time.
       clock.lap(p.do === "think" ? "think" : "marks");
       const got = decided(n, heard);
@@ -940,25 +988,6 @@ export async function runStay(n: number): Promise<Result> {
     command: "run stay",
     status: "succeeded",
     summary: `task #${n}: stayed, ${done.answered} answer${done.answered === 1 ? "" : "s"}; left: ${done.why}`,
-  };
-}
-
-/** A stay's turn, timed by phase, with the gh calls each made (ADR 0051 B0's measure). */
-function turnClock() {
-  const secs = (ms: number) => `${Math.round(ms / 100) / 10} s`;
-  const laps: string[] = [];
-  let at = Date.now();
-  let calls = callsSoFar().length;
-  return {
-    lap(name: string) {
-      const made = callsSoFar().slice(calls);
-      laps.push(
-        `${name} ${secs(Date.now() - at)}${made.length ? ` (${made.map((c) => `${c.name} ${secs(c.ms)}`).join(", ")})` : ""}`,
-      );
-      at = Date.now();
-      calls = callsSoFar().length;
-    },
-    line: () => `stay turn: ${laps.join(" · ")}`,
   };
 }
 
@@ -1097,6 +1126,7 @@ export async function runFailed(n: number, e?: unknown): Promise<Result> {
   const st: TaskState = {
     ...s.state,
     working: undefined,
+    again: undefined,
     phase: "failed",
     failed: { at: new Date().toISOString(), problem: p },
   };

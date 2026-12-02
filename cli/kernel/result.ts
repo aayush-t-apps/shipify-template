@@ -45,6 +45,11 @@ export const Result = z.object({
    */
   split: z.array(SplitEntry).min(2).max(8).optional(),
   /**
+   * The split is joined (ADR 0085): its parts start at once, each ends with a branch or an answer,
+   * and a join run here makes one PR or one answer from them.
+   */
+  join: z.boolean().optional(),
+  /**
    * A task first (ADR 0075): a fix on main this task needs before it can go on, as the box runs
    * main's code. Listed for your yes, alone; on it, opened and started, and this task waits for it
    * and carries on by itself when it merges (ADR 0080). With `separate`, work this task doesn't

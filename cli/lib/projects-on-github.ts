@@ -222,30 +222,36 @@ export function reposOnGitHub(token: string | undefined, account?: string): Repo
   return token ? [...listed(token, account).repos] : [];
 }
 
-/** How long a box keeps an installation's repo list for the next runs' plans. */
-export const KEEP_MS = 10 * 60_000;
+/**
+ * How long a box keeps an installation's repo list for the next runs' plans: a day (ADR 0081). A
+ * repo your words name that it hasn't got is read at once (`needs`), so only one made today that
+ * no words name can be missing.
+ */
+export const KEEP_MS = 24 * 60 * 60_000;
 
 /**
  * `reposOnGitHub` for a run's plan, without waiting. `keep`: the folder a box keeps the list in
  * (the runner's own cache, never an agent's), one file per installation (`own`, or the account's
- * login), used for 10 minutes. `needs`: a repo the task names, which a kept list must have, so a
- * repo made since is read at once.
+ * login), used for a day. `needs`: the repos the task's words name (its title's, and the new words'
+ * `look at`), which a kept list must have, so a repo made since is read at once.
  */
 export async function reposKept(
   token: string | undefined,
-  opts: { account?: string; keep?: string; needs?: string; now?: number } = {},
+  opts: { account?: string; keep?: string; needs?: string[]; now?: number } = {},
 ): Promise<RepoRef[]> {
   if (!token) return [];
   const key = (opts.account ?? "own").toLowerCase();
   const file = opts.keep && /^[a-z0-9-]+$/.test(key) ? join(opts.keep, `repos-${key}.json`) : "";
   const now = opts.now ?? Date.now();
-  const needs = opts.needs?.toLowerCase();
+  const needs = (opts.needs ?? []).map((n) => n.toLowerCase());
   if (file)
     try {
       const k = JSON.parse(readFileSync(file, "utf8")) as { at?: number; repos?: RepoRef[] };
       const fresh = typeof k.at === "number" && k.at <= now && now - k.at < KEEP_MS;
-      const has = (r: RepoRef) => r.name.toLowerCase() === needs || r.repo.toLowerCase() === needs;
-      if (fresh && Array.isArray(k.repos) && (!needs || k.repos.some(has))) return k.repos;
+      const has = (n: string) => (r: RepoRef) =>
+        r.name.toLowerCase() === n || r.repo.toLowerCase() === n;
+      if (fresh && Array.isArray(k.repos) && needs.every((n) => k.repos?.some(has(n))))
+        return k.repos;
     } catch {}
   const repos = [...(await listedAsync(token, opts.account)).repos];
   if (file)

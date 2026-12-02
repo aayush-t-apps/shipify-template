@@ -49,6 +49,7 @@ import {
   runners,
   type Settings,
   STATUS_LABEL,
+  settings,
   toBoxes,
 } from "../settings.ts";
 import {
@@ -181,10 +182,11 @@ function stateOf(i: Issue, running: boolean): State {
 
 /**
  * A part's parent (ADR 0066), or a chat's project (ADR 0069): its body's first line after the
- * door's hidden one, `Part of #<n>`.
+ * door's hidden one, `Part of #<n>`, or a joined part's `Part of #<n>, joined` (ADR 0085).
  */
 const parentOf = (i: Issue) =>
-  Number(/^Part of #(\d+)[ \t]*(?:\r?\n|$)/.exec(withoutLine(i.body ?? ""))?.[1]) || undefined;
+  Number(/^Part of #(\d+)(?:, joined)?[ \t]*(?:\r?\n|$)/.exec(withoutLine(i.body ?? ""))?.[1]) ||
+  undefined;
 
 /** How long a moved chat's project is kept: a move is once (capture.ts `moveToProject`). */
 const MOVED_MS = 86_400_000;
@@ -355,11 +357,12 @@ async function liveRuns(env: Env, deps: Deps, gh: GitHub): Promise<Map<number, R
 }
 
 /**
- * Your boxes as a guest's list has them (ADR 0071): only whether one is online, so their chat says
- * "Starting…", not "Waiting for a box"; no name, slot or load of yours.
+ * Your boxes as a guest's list has them (ADR 0071): only whether a machine takes runs (a box online,
+ * or GitHub's while the backup is on, ADR 0083), so their chat says "Starting…", not "Waiting for a
+ * box"; no name, slot or load of yours.
  */
-const unnamed = (b: { online: boolean }[]) => [
-  { name: "", online: b.some((x) => x.online), slots: 0, busy: 0 },
+const unnamed = (b: { online: boolean }[], backup: boolean) => [
+  { name: "", online: backup || b.some((x) => x.online), slots: 0, busy: 0 },
 ];
 
 /** Tasks (and PRs) a page of a guest's list reads. */
@@ -390,7 +393,7 @@ export async function list(
   const first = page === 1 && !closed;
   const per = guest ? LIST_PAGE : OWNER_PAGE;
   const theirs = guest ? `&labels=${encodeURIComponent(guestLabel(guest))}` : "";
-  const [issues, live, boxes] = await Promise.all([
+  const [issues, live, seen, backup] = await Promise.all([
     read<Issue[]>(
       env,
       deps,
@@ -401,10 +404,16 @@ export async function list(
     first
       ? runners(gh, deps.now(), 30_000, reader(env, deps))
           .then(toBoxes)
-          .then((b) => (guest ? unnamed(b) : b))
-          .catch(() => [])
-      : [],
+          .catch(() => undefined)
+      : undefined,
+    // Where a waiting run starts while no box is online (ADR 0083): the settings, kept a minute.
+    first
+      ? settings(gh, deps.now())
+          .then((s) => s.backup)
+          .catch(() => false)
+      : false,
   ]);
+  const boxes = !seen ? [] : guest ? unnamed(seen, backup) : seen;
   const shown = issues.filter((i) => !hidden(i) && whose(i) === guest);
   const parents = await parentsOf(gh, deps, shown);
   const tasks = shown.map((i) => {
@@ -442,6 +451,7 @@ export async function list(
     v: 1,
     version: build(env),
     boxes,
+    ...(backup && !guest ? { backup: "on" as const } : {}),
     running,
     tasks,
     closed,
@@ -934,6 +944,8 @@ export async function thread(
       ...(parent ? { parent } : {}),
       ...(labels.includes(STARTED_LABEL) ? { started: true as const } : {}),
       ...(project ? { project } : plan ? { plan } : {}),
+      // A joined split's join (ADR 0085), from its status comment: only with its Plan card.
+      ...(!project && plan && seen?.join ? { join: seen.join } : {}),
       ...(progress ? { progress: await progress } : {}),
       ...(doc ? { doc } : {}),
     },

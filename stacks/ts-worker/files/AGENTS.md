@@ -35,8 +35,8 @@ sign-in names a public page instead (`export E2E_HOME := /a-public-page` in `pro
 ## Storage
 
 <!-- #if OPTIONS -->
-This app keeps data on Cloudflare: its stack options, in `shipify.json`. Shipify's
-`stacks/_cloudflare/storage.md` has the details.
+This app's stack options are in `shipify.json`. Shipify's `stacks/_cloudflare/storage.md` has the
+details of its storage, if any.
 <!-- #endif -->
 <!-- #if OPTION_KV -->
 - **KV** (`env.KV`): key-value data. Free: 100,000 reads and 1,000 writes a day.
@@ -72,12 +72,47 @@ This app keeps data on Cloudflare: its stack options, in `shipify.json`. Shipify
   costs nothing.
 <!-- #endif -->
 <!-- #if OPTIONS -->
-- Unit tests get real local storage, empty on each run: `localBindings()` in `tests/unit/support/`.
+- Unit tests get the bindings as `wrangler dev` runs them, storage empty on each run:
+  `localBindings()` in `tests/unit/support/`.
 - `wrangler.jsonc` names the bindings without ids: each deploy finds or makes them.
 <!-- #endif -->
 <!-- #if !OPTIONS -->
 None. To keep data, add a stack option (KV for key-value, D1 for SQL, R2 for files, DO for live state and WebSockets) as a change: Shipify's
 `stacks/_cloudflare/storage.md` says how.
+<!-- #endif -->
+
+## Notifications
+
+<!-- #if OPTION_NOTIFY -->
+This app rings a phone, locked too, now or at a set time, through Shipify's notify Worker (the
+`notify` option; Shipify's `stacks/_cloudflare/notify.md` has the details). A page alerts only the
+phone it's open on: its own subscription goes with each call, and notify holds that rule.
+- In `index.html`: `<script src="/api/notify/notify.js"></script>`; in the UI,
+  `await window.notify.at({ title: "Done", body: "30 min of study", tag: "focus-end", url: "/" }, { at: Date.now() + 30 * 60_000 })`.
+  On days at a local time: `{ time: "07:30", days: [1, 3, 5], zone: "Asia/Kolkata" }` (1 is
+  Monday). Also `notify.cancel(tag)` (no tag: all), `notify.list()`, `notify.allow()` (ask from a
+  tap), `notify.off()` and `notify.on()`. Each answers `{ ok: true, … }` or `{ ok: false, why }`
+  in plain words, and none throws: show `why`. Type it once in `src/web/lib/` (`declare global`).
+- An alert: `title` (100), `body` (300), `tag` (the same tag replaces it; use your own prefix),
+  `url` (a page of this site, where a tap goes), `icon` and `badge` (by default `/icon-192.png`,
+  your logo, and `/badge-96.png`, one colour for Android's status bar: put both in `public/`),
+  `image`, `silent`, `renotify`, and up to 2 `buttons`: `{ id: "snooze", title: "Snooze 5 min" }`
+  rings it again in 5 minutes, once, under its own tag `<tag>:snooze` (a repeating alert keeps its
+  days; `cancel(tag)` leaves the snooze); another opens its `url`. Android picks the sound.
+- A tap opens the alert's `url`. When that page is open already (on a computer, often in front),
+  the tap only brings it forward, so the page shows what the tap means itself:
+  `window.notify.onTap(({ tag, url }) => …)` (it answers a function that stops it). A button calls
+  no `onTap`.
+- A service worker of the app's own: `importScripts("/api/notify/sw.js");` at its top. Without
+  one, `notify.js` registers that one.
+- `src/worker/notify/` (the route `/api/notify/` and both scripts) is stack-owned: `ship upgrade`
+  replaces it, so never add code there. Unit tests: `fakeNotify()` in `tests/unit/support/`.
+- Limits: 20 alerts per phone; one over an hour late (an outage) doesn't ring. Free, and PR
+  previews call notify too.
+<!-- #endif -->
+<!-- #if !OPTION_NOTIFY -->
+None. To ring a phone now or at a set time, locked too, add the `notify` option as a change:
+Shipify's `stacks/_cloudflare/notify.md` says how.
 <!-- #endif -->
 
 ## Rules

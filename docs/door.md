@@ -19,7 +19,7 @@ Worker ([watch.md](watch.md)).
 | `GET /` | the bare address, for everyone: you to `/admin/chat/`, a guest to `/guest/`, else a page with both ways in (`edge/src/web/home.ts`) | Access's sign-in cookie, checked as its token is; none for the page, which shows nothing |
 | `GET /draw/` | the web chat's diagram frame: a static page with no data ([below](#the-web-chat)) | none: outside the sign-in |
 | `GET /note/icon.png`, `/note/badge.png` | a notification's icon and badge, which the phone fetches by itself (ADR 0050) | none: outside the sign-in, so they show after its session ends |
-| `GET /health` | `ci.yml` and `ship door check` | none. It shows the version, the commit, and the door App's reach and permissions, nothing secret |
+| `GET /health` | `ci.yml` and `ship door check` | none. It shows the version, the commit, the door App's reach and permissions, and whether notify answers (`"notify": "ok"`, `"not bound"` or `"not answering"`, checked at most once a minute), nothing secret |
 
 - **Anything else** gets 404.
 - **A route missing a key** answers 503 `unconfigured` and logs the key's name, never its value.
@@ -100,8 +100,15 @@ one gets no answer.
   Each write carries your hidden line, so the box trusts the page as yours; a Library page starts no
   run.
 
-**4. It answers "Got it · #12",** the number a link to the task, adding "No box is online: it runs
-when one is back" when that's so.
+**4. It answers "Got it · #12",** the number a link to the task, adding a line when no box is
+online (from the runners, kept 30 seconds). With a box set up, GitHub's machines take the run (ADR
+0083): "No box is online, so it runs on GitHub's machine (the backup)." while `SHIPIFY_BACKUP` is
+on; while it's off, the door asks for it at once, by the watch's own bell (a `backup: on` finding on
+the status task, once in 10 minutes at most; [watch.md](watch.md#the-runs-it-rings)), and says "No
+box is online, so Shipify is turning on GitHub's machines as the backup: it starts there in a minute
+or two." With no box at all, or after GitHub refused the switch's write: "No box is online: it runs
+when one is back." The web chat shows "Sent · #12" for the "Got it", and this line under your
+message for a minute (`note`); the run's own line then says where it starts.
 
 **Refused at once, nothing written:** #n doesn't exist; #n is a pull request, the status task, a
 notebook page or locked; #n isn't yours (opened by someone other than you, the door or a run).
@@ -187,7 +194,7 @@ removed guest's run makes no call. The guest's own run has no OIDC token, so it 
 | **The headline** | "All good", or the first thing that isn't ("1 thing needs you", "acme-site is failing") | all below |
 | **Needs you** | each task waiting for you, linked | open tasks labelled `needs you` |
 | **Apps** | each app's link, up / failing / taken down, its repo | the status task's record, as the watch last saw it |
-| **Boxes** | each box online or not, its slots and how many are busy | shipify's runners |
+| **Boxes** | each box online or not, its slots and how many are busy; while the backup is on, "Backup on: GitHub's machines take tasks until a box is back." (ADR 0083; `/ping` and the pinned status say it too) | shipify's runners, and the variable `SHIPIFY_BACKUP` |
 | **Coming up** | each repeat's and recipe's next time, linked to its task | the record |
 | **Recipes** | each recipe, its next time, its file and task | the record |
 | **Recent** | the last 10 things the watch saw | the record |
@@ -230,13 +237,16 @@ What it does and how to set it up: [channels.md](channels.md#the-web-chat).
   `files`, `setup`, `file/<ref>` and `doc/<ref>` to read; `POST` `file`, `send`, `repeat` and `push`
   to write. A
   `POST` must carry the edge's own `Origin` and `x-shipify-chat: 1`.
-- **Notifications** (ADR 0050): `POST …/api/push` with `{"on": <the browser's subscription>}` keeps
-  a device (5 at most, a sixth replacing the oldest), `{"off": "<its address>"}` drops one; back
-  come the devices kept, each a short id, its push service and since when. A device is kept only
-  on a known push service (Google's, Apple's, Mozilla's, Microsoft's), in one KV key,
-  `push:web:<chat>`. The menu carries the public key the page subscribes with; Setup lists the
-  devices. `edge/src/push.ts` sends each one: encrypted (RFC 8291) and signed (VAPID, RFC 8292)
-  with `WEB_PUSH_KEY`, on WebCrypto alone. The page's service worker is `sw.js`, one of its files
+- **Notifications** (ADR 0050, ADR 0082): the edge binds to notify (`notify/`, the Worker
+  `shipify-notify`) as `NOTIFY`, by its way in `Notify`, as the app `shipify`, and names the chat
+  from your sign-in. `POST …/api/push` with `{"on": <the browser's subscription>}` has notify keep
+  a device (5 at most, a sixth replacing the oldest), `{"off": "<its address>"}` drop one; back
+  come the devices kept, each a short id, its push service and since when. notify keeps a device
+  only on a known push service (Google's, Apple's, Mozilla's, Microsoft's). The menu carries the
+  public key the page subscribes with (notify's, read once an hour); Setup lists the devices. A
+  reply's notification is one call, `NOTIFY.send`: notify sends each one, encrypted (RFC 8291) and
+  signed (VAPID, RFC 8292) with Shipify's key, which it made and keeps in its own Durable Object.
+  Without the binding, `…/api/push` answers 409. The page's service worker is `sw.js`, one of its files
   (the CSP allows `worker-src 'self'`); Android's share posts to `/admin/chat/share`, which it
   answers on the phone (a share that reaches the edge before it's installed opens New chat).
 - **Reads** are GitHub's record, read-only, as the door App. A thread asks for
@@ -287,9 +297,9 @@ What it does and how to set it up: [channels.md](channels.md#the-web-chat).
   and deleted by the weekly clean-up 30 days after it closes (ADR 0069); a run's file of what
   never closes (a repeat, a recipe, an open project's chat), 30 days after it was made. Uploads stream in, 95 MB
   at most (inside Cloudflare's 100 MB a request). A file used in a second chat is copied for it;
-  a copy no chat takes (the door refused the message, or it named no chat) is deleted at once. KV (`FILES`) keeps only your model and your devices. A run fetches one through
+  a copy no chat takes (the door refused the message, or it named no chat) is deleted at once. KV (`FILES`) keeps only your model (your devices are notify's). A run fetches one through
   `GET /door/file/web:<ref>`, 100 MB at most. **`POST /door/files/forget`** `{"chats": [n, …],
-  "old": [n, …]}` (500 at most in each; the box sends more in calls of 500) is the weekly
+  "old": [n, …]}` (500 at most in each; the due run sends more in calls of 500) is the weekly
   clean-up's: it takes only watch.yml's OIDC token (task.yml's gets 403), deletes those chats'
   files, every file no chat used (yours or a guest's) made 60 days ago or more, and the runs'
   files made 30 days ago or more of the `old` chats (what never closes: an open repeat or recipe,
@@ -391,15 +401,19 @@ Yearly, or when GitHub refuses it (the bot and the watch say so in your chat):
   [settings.md](settings.md).
 - **Plain values** come from shipify's variables, handed over by the deploy. Your time zone is read
   live too, with the other variables it reads (a minute at most): a change shows with no deploy.
-- **The deploy:** `ci.yml`'s `edge` job, after its checks, when `edge/`, `cli/contracts/` or
-  `intents.json` changed, or on a run by hand (`door setup` starts one). A change to
-  `executors.json` or `tools.json` alone doesn't start it, so the web chat shows it after the next
-  edge deploy (run the edge job by hand from Actions, or wait). It runs `wrangler deploy` (with
-  `--domain shipify.<APPS_DOMAIN>` when you have a domain) with shipify's secret `CF_DEPLOY_TOKEN`,
-  its variable `CLOUDFLARE_ACCOUNT_ID`, and your time zone. A deploy never sends or deletes the
-  Worker's secrets.
-- **Rollback:** if `/health` doesn't show the new commit within 2 minutes, the job runs `wrangler
-  rollback`.
+- **The deploy:** `ci.yml`'s `edge` job, after its checks, when `edge/`, `notify/`,
+  `cli/contracts/` or `intents.json` changed, or on a run by hand (`door setup` starts one). A
+  change to `executors.json` or `tools.json` alone doesn't start it, so the web chat shows it after
+  the next edge deploy (run the edge job by hand from Actions, or wait). It deploys notify first
+  (`wrangler deploy --config notify/wrangler.jsonc`: the edge binds to it, and its deploy fails
+  while notify isn't there), then the edge with `wrangler deploy` (with `--domain
+  shipify.<APPS_DOMAIN>` when you have a domain), with shipify's secret `CF_DEPLOY_TOKEN`, its
+  variable `CLOUDFLARE_ACCOUNT_ID`, and your time zone. A deploy never sends or deletes the
+  Worker's secrets; notify has none. Once, after the switch to notify, the job takes the edge's
+  old `WEB_PUSH_KEY` and its old device lists (`push:` keys in `FILES`) off (ADR 0082; that step
+  goes with Shipify 0.2.0).
+- **Rollback:** if `/health` doesn't show the new commit, with `"notify": "ok"`, within 2 minutes,
+  the job runs `wrangler rollback` on the edge, and on notify when it has a version to go back to.
 - **Its addresses:** workers.dev, and your domain when you have one; no previews. Nothing runs a
   PR's code.
 
@@ -413,7 +427,7 @@ Yearly, or when GitHub refuses it (the bot and the watch say so in your chat):
 | `edge/src/page.ts`, `access.ts` | the status page, and Access's token check |
 | `edge/setup/page.ts` | `ship door page` |
 | `edge/src/channels/` | the chat channels: the contract (`channel.ts`), the registry (`index.ts`), Telegram's adapter (`telegram.ts`), the web chat's (`web.ts`) |
-| `edge/src/push.ts` | Web Push, for a chat read in place: a notification to one device, encrypted and signed (ADR 0050) |
+| `notify/` | notify (ADR 0082), the Worker `shipify-notify`: the web chat's notifications and any app's, now or at a set time. `src/api.ts` its calls (the edge imports it as types only), `src/box.ts` an app's key, devices, alerts and alarm, `src/calls.ts` its two ways in (`Notify`, `Page`), `src/out/webpush.ts` Web Push, encrypted and signed |
 | `edge/src/web/`, `edge/public/admin/chat/` | the web chat: its routes, reads, cleaning (`clean.ts`), files and forms; the page, and its service worker (`sw.js`) |
 | `edge/public/draw/` | the chat's diagram frame (`/draw/`) |
 | `edge/public/note/` | a notification's icon and badge (`/note/`) |

@@ -3,6 +3,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   againLine,
+  BACKUP_RETRY,
   chatMenu,
   fromLine,
   isAgain,
@@ -250,37 +251,104 @@ describe("pin", () => {
 });
 
 describe("stopped", () => {
-  it("a task whose run ended before it finished says Stopped, once: nothing starts it but your `continue` (ADR 0040)", async () => {
+  const RESTARTED =
+    "This task's run stopped before it finished (the box restarted, or the run broke off), so Shipify started it once more.";
+  const STOPPED =
+    "No run carried it on (it stopped early too, or never started), so it's Stopped: reply `continue` to carry it on from where it got to, or close it.";
+  /** A task's run of the task runs' list, started and last updated this long ago. */
+  const taskRun = (
+    f: ReturnType<typeof world>,
+    n: number,
+    id: number,
+    status: string,
+    started: number,
+    updated = started,
+  ) => ({
+    id,
+    status,
+    conclusion: status === "completed" ? "failure" : null,
+    display_title: `task #${n}`,
+    created_at: new Date(f.w.at - started).toISOString(),
+    updated_at: new Date(f.w.at - updated).toISOString(),
+  });
+
+  it("starts a task whose run ended before it finished once more, then says Stopped when that run ends early too (task #853)", async () => {
+    const f = world(k);
+    const s = status(f);
+    const t = f.issue();
+    const runs = [taskRun(f, t.number, 77, "completed", 20 * MIN, 15 * MIN)];
+    f.w.runs["task.yml"] = runs;
+    const st = f.comment(t.number, `${statusLine({ working: 77 })}\nworking · 77`, RUN);
+    const again = () => f.w.comments.filter((c) => c.issue === t.number && isAgain(c.body));
+    const said = () =>
+      f.w.comments
+        .filter((c) => c.issue === s.number)
+        .flatMap((c) => readFindings(c.body)?.notes ?? []);
+    // Once more, by itself: the door App's comment, whose event starts the run. Not your words (no
+    // `from` line), not Stopped, and nothing said on the status task.
+    await run(f);
+    expect(again()).toHaveLength(1);
+    expect(again()[0]?.performed_via_github_app?.id).toBe(APP_ID);
+    expect(readFrom(again()[0]?.body)).toBeUndefined();
+    expect(withoutLine(again()[0]?.body)).toBe(RESTARTED);
+    expect(t.labels).toEqual([]);
+    expect(said()).toEqual([]);
+    // Its run waits for a box, then works: its status says it's the start once more (`again`).
+    runs.unshift(taskRun(f, t.number, 78, "queued", 0));
+    f.later(5 * MIN);
+    await run(f);
+    st.body = `${statusLine({ working: 78, again: 78 })}\nworking · 78`;
+    runs[0] = taskRun(f, t.number, 78, "in_progress", 5 * MIN);
+    f.later(5 * MIN);
+    await run(f);
+    expect(again()).toHaveLength(1);
+    expect(t.labels).toEqual([]);
+    // That run ends early too: Stopped, said on the task (its comment, edited: an edit starts no
+    // run) and on the status task, once, and started no more.
+    runs[0] = taskRun(f, t.number, 78, "completed", 10 * MIN, 3 * MIN);
+    await run(f);
+    expect(t.labels).toEqual(["stuck"]);
+    expect(again()).toHaveLength(1);
+    expect(withoutLine(again()[0]?.body)).toBe(`${RESTARTED}\n\n${STOPPED}`);
+    expect(said().map((n) => n.problem.code)).toEqual(["stopped"]);
+    f.later(11 * MIN);
+    await run(f);
+    expect(again()).toHaveLength(1);
+    expect(said()).toHaveLength(1);
+    expect(f.w.events[t.number]?.map((e) => (e.label as { name: string }).name)).toEqual(["stuck"]);
+  });
+
+  it("never starts again a run that replied, whose end alone went unwritten: Stopped, as before", async () => {
     const f = world(k);
     status(f);
     const t = f.issue();
-    f.w.runs["task.yml"] = [
-      {
-        id: 77,
-        status: "completed",
-        conclusion: "failure",
-        display_title: `task #${t.number}`,
-        created_at: new Date(f.w.at - 20 * MIN).toISOString(),
-        updated_at: new Date(f.w.at - 15 * MIN).toISOString(),
-      },
-    ];
-    f.comment(
-      t.number,
-      `${statusLine({ working: 77, cursor: { id: 0, at: new Date(f.w.at - HOUR).toISOString() } })}\nworking · 77`,
-      RUN,
-    );
-    const s = f.w.issues.find((i) => i.labels.includes("shipify-status"));
+    f.w.runs["task.yml"] = [taskRun(f, t.number, 77, "completed", 20 * MIN, 15 * MIN)];
+    f.comment(t.number, `${statusLine({ working: 77 })}\nworking · 77`, RUN);
+    f.reply(t.number, line(), "Blue it is.");
     await run(f);
-    expect(t.labels).toContain("stuck");
-    expect(f.w.events[t.number]?.map((e) => (e.label as { name: string }).name)).toEqual(["stuck"]);
-    const notes = f.w.comments
-      .filter((c) => c.issue === s?.number)
-      .map((c) => readFindings(c.body));
-    expect(notes.flatMap((n) => n?.notes ?? []).map((n) => n.problem.code)).toEqual(["stopped"]);
-    // Left alone after: no start, no second note.
-    f.later(11 * MIN);
+    expect(t.labels).toEqual(["stuck"]);
+    // Its reply is what it said: nothing more on the task.
+    expect(f.w.comments.filter((c) => c.issue === t.number && isAgain(c.body))).toEqual([]);
+  });
+
+  it("says Stopped when the run it started once more never shows in 10 minutes", async () => {
+    const f = world(k);
+    status(f);
+    const t = f.issue();
+    f.w.runs["task.yml"] = [taskRun(f, t.number, 77, "completed", 20 * MIN, 15 * MIN)];
+    f.comment(t.number, `${statusLine({ working: 77 })}\nworking · 77`, RUN);
+    const again = () => f.w.comments.filter((c) => c.issue === t.number && isAgain(c.body));
     await run(f);
-    expect(f.w.events[t.number]).toHaveLength(1);
+    expect(again()).toHaveLength(1);
+    // GitHub dropped its event: no run, and the status still names the one that ended.
+    f.later(5 * MIN);
+    await run(f);
+    expect(t.labels).toEqual([]);
+    f.later(6 * MIN);
+    await run(f);
+    expect(t.labels).toEqual(["stuck"]);
+    expect(again()).toHaveLength(1);
+    expect(withoutLine(again()[0]?.body)).toBe(`${RESTARTED}\n\n${STOPPED}`);
   });
 
   it("finds a task's run in the task runs' list, and reads it alone only when it's older than the list", async () => {
@@ -305,8 +373,9 @@ describe("stopped", () => {
     f.comment(old.number, `${statusLine({ working: 5 })}\nworking · 5`, RUN);
     f.comment(recent.number, `${statusLine({ working: 200 })}\nworking · 200`, RUN);
     await run(f);
-    expect(old.labels).toContain("stuck");
-    expect(recent.labels).toContain("stuck");
+    const restarted = (n: number) => f.w.comments.some((c) => c.issue === n && isAgain(c.body));
+    expect(restarted(old.number)).toBe(true);
+    expect(restarted(recent.number)).toBe(true);
     expect(f.gh().filter((c) => c.startsWith("GET repos/o/shipify/actions/runs/"))).toEqual([
       "GET repos/o/shipify/actions/runs/5",
     ]);
@@ -1005,8 +1074,9 @@ describe("the budget", () => {
     expect(r.spent).toBeLessThanOrEqual(BUDGET);
     expect(f.w.calls.length - before).toBeLessThan(45);
     expect(r.done).toContain("stopped");
-    // Marked Stopped three at most this tick (none started); the rest wait.
-    expect(f.w.issues.filter((i) => i.labels.includes("stuck"))).toHaveLength(3);
+    // Started once more three at most this tick (task #853), none Stopped; the rest wait.
+    expect(f.w.comments.filter((c) => isAgain(c.body))).toHaveLength(3);
+    expect(f.w.issues.filter((i) => i.labels.includes("stuck"))).toEqual([]);
     expect(r.left.length + r.done.length).toBe(5);
   });
 
@@ -1098,5 +1168,230 @@ describe("the door App's key refused", () => {
     f.later(HOUR);
     await run(f);
     expect(told(f)).toEqual([]);
+  });
+});
+
+// ADR 0083: GitHub's machines take the runs while no box is online. The watch finds when the switch
+// (SHIPIFY_BACKUP) and the boxes disagree; the status task's github job reads the runners itself and
+// flips it.
+describe("the backup switch (ADR 0083)", () => {
+  const offline = (f: ReturnType<typeof world>) => {
+    f.w.runners[0] = { ...f.w.runners[0], status: "offline" } as never;
+  };
+
+  it("asks for it on when every box goes offline, and off when one is back", async () => {
+    const f = world(k);
+    const s = status(f, { boxes: { pi: {} } });
+    offline(f);
+    const r = await run(f);
+    expect(r.findings?.boxes).toEqual({ pi: "offline" });
+    expect(r.findings?.backup).toBe("on");
+    expect(s.labels).toContain("watch:alert-github");
+    const said = f.w.comments.filter((c) => c.issue === s.number).at(-1)?.body ?? "";
+    expect(readFindings(said)?.backup).toBe("on");
+    expect(said).toContain("- every box is offline: tasks go to GitHub's machines");
+    const back = world(k);
+    status(back, { boxes: { pi: { offline: new Date(back.w.at - HOUR).toISOString() } } });
+    back.w.variables.SHIPIFY_BACKUP = "github";
+    const r2 = await run(back);
+    expect(r2.findings?.boxes).toEqual({ pi: "online" });
+    expect(r2.findings?.backup).toBe("off");
+    const said2 = back.w.comments.at(-1)?.body ?? "";
+    expect(said2).toContain("- a box is back: tasks go to your boxes again");
+  });
+
+  // Task #876: GitHub listed every workpi slot offline for half an hour while two ran tasks, so the
+  // watch said it offline and the switch went on. A slot that runs a job is up: nothing found.
+  it("finds nothing while GitHub lists the box offline but its slot runs a job, or is busy", async () => {
+    const f = world(k);
+    const s = status(f, { boxes: { pi: {} } });
+    offline(f);
+    f.w.runs["task.yml"] = [
+      {
+        id: 7,
+        status: "in_progress",
+        conclusion: null,
+        display_title: "task #3",
+        created_at: new Date(f.w.at - 60_000).toISOString(),
+        runner: "pi-1",
+      },
+    ];
+    expect((await run(f)).findings).toBeUndefined();
+    expect(s.labels).toEqual(["shipify-status"]);
+    // GitHub marks it busy: no read of the jobs needed.
+    const busy = world(k);
+    status(busy, { boxes: { pi: {} } });
+    busy.w.runners[0] = { ...busy.w.runners[0], status: "offline", busy: true } as never;
+    expect((await run(busy)).findings).toBeUndefined();
+    expect(busy.w.calls.some((c) => c.includes("actions/runs?"))).toBe(false);
+  });
+
+  it("finds nothing while they agree, and a box back at its second look asks nothing", async () => {
+    const on = world(k);
+    status(on, { boxes: { pi: {} } });
+    offline(on);
+    on.w.variables.SHIPIFY_BACKUP = " github ";
+    const r = await run(on);
+    expect(r.findings?.boxes).toEqual({ pi: "offline" });
+    expect(r.findings?.backup).toBeUndefined();
+    const off = world(k);
+    status(off, { boxes: { pi: {} } });
+    expect((await run(off)).findings).toBeUndefined();
+    // Offline at the first look, back at the second, 4 minutes on: a restart, no switch.
+    const restart = world(k);
+    status(restart, { boxes: { pi: {} } });
+    offline(restart);
+    restart.deps.sleep = async () => {
+      restart.w.runners[0] = { ...restart.w.runners[0], status: "online" } as never;
+    };
+    expect((await run(restart)).findings).toBeUndefined();
+  });
+
+  it("doesn't wait out the 4-minute confirmation while a task's run waits for a box (task #868)", async () => {
+    const queued = (f: ReturnType<typeof world>, status: string) => {
+      f.w.runs["task.yml"] = [
+        {
+          id: 9,
+          status,
+          conclusion: null,
+          display_title: "task #12",
+          created_at: new Date(f.w.at - MIN).toISOString(),
+        },
+      ];
+    };
+    const f = world(k);
+    const s = status(f, { boxes: { pi: {} } });
+    offline(f);
+    queued(f, "queued");
+    let slept = 0;
+    f.deps.sleep = async () => {
+      slept++;
+    };
+    const r = await run(f);
+    expect(slept).toBe(0);
+    expect(r.findings?.boxes).toEqual({ pi: "offline" });
+    expect(r.findings?.backup).toBe("on");
+    expect(s.labels).toContain("watch:alert-github");
+    // No run waiting, or one that's working: the confirmation as before.
+    for (const st of ["in_progress", "completed"]) {
+      const g = world(k);
+      status(g, { boxes: { pi: {} } });
+      offline(g);
+      queued(g, st);
+      let waited = 0;
+      g.deps.sleep = async () => {
+        waited++;
+      };
+      expect((await run(g)).findings?.backup).toBe("on");
+      expect(waited).toBe(1);
+    }
+    // The backup on already: nothing to hurry.
+    const on = world(k);
+    status(on, { boxes: { pi: {} } });
+    offline(on);
+    queued(on, "queued");
+    on.w.variables.SHIPIFY_BACKUP = "github";
+    let held = 0;
+    on.deps.sleep = async () => {
+      held++;
+    };
+    await run(on);
+    expect(held).toBe(1);
+  });
+
+  it("asks again at most once an hour while the switch can't be written", async () => {
+    const f = world(k); // 12:00: an hour's turn
+    const s = status(f, { boxes: { pi: { offline: new Date(f.w.at - HOUR).toISOString() } } });
+    offline(f);
+    expect((await run(f)).findings?.backup).toBe("on");
+    // The alert run took its label off, and the job couldn't write the switch.
+    s.labels = s.labels.filter((l) => !l.startsWith("watch:alert"));
+    for (let i = 1; i < 12; i++) {
+      clearCaches();
+      f.later(5 * MIN);
+      expect((await run(f)).findings).toBeUndefined();
+    }
+    clearCaches();
+    f.later(5 * MIN); // 13:00
+    expect((await run(f)).findings?.backup).toBe("on");
+  });
+
+  it("asks for the job again at most hourly while a run it couldn't move still waits for a box", async () => {
+    const f = world(k); // 12:00: an hour's turn
+    const offlineSince = new Date(f.w.at - HOUR).toISOString();
+    const s = status(f, { boxes: { pi: { offline: offlineSince } }, alerted: [BACKUP_RETRY] });
+    offline(f);
+    f.w.variables.SHIPIFY_BACKUP = "github";
+    expect((await run(f)).findings?.backup).toBe("on");
+    s.labels = s.labels.filter((l) => !l.startsWith("watch:alert"));
+    clearCaches();
+    f.later(5 * MIN);
+    expect((await run(f)).findings).toBeUndefined();
+    // Without the mark, the switch and the boxes agree: nothing.
+    const quiet = world(k);
+    status(quiet, { boxes: { pi: { offline: offlineSince } } });
+    offline(quiet);
+    quiet.w.variables.SHIPIFY_BACKUP = "github";
+    expect((await run(quiet)).findings).toBeUndefined();
+  });
+
+  it("never asks for it with no box at all: a copy with no box gets no backup", async () => {
+    const none = world(k);
+    status(none, { boxes: {} });
+    none.w.runners = [];
+    expect((await run(none)).findings).toBeUndefined();
+    // A box gone from GitHub (the last one): said, with no switch.
+    const gone = world(k);
+    status(gone, { boxes: { pi: {} } });
+    gone.w.runners = [];
+    const r = await run(gone);
+    expect(r.findings?.boxes).toEqual({ pi: "gone" });
+    expect(r.findings?.backup).toBeUndefined();
+    // A runner that isn't a box's (no shipify-box label) is no box.
+    const other = world(k);
+    status(other, { boxes: {} });
+    other.w.runners = [{ name: "ci", status: "offline", busy: false, labels: [] }];
+    expect((await run(other)).findings).toBeUndefined();
+  });
+
+  it("the pinned status says it while it's on", async () => {
+    clearCaches();
+    const f = world(k);
+    status(f, { boxes: { pi: { offline: new Date(f.w.at - HOUR).toISOString() } } });
+    offline(f);
+    f.w.variables.SHIPIFY_BACKUP = "github";
+    f.w.pinned = {
+      message_id: 7,
+      text: pinText([{ name: "pi", online: true, slots: 1, busy: 0 }], []),
+      from: { is_bot: true },
+    };
+    await run(f);
+    expect(f.w.pinned?.text.split("\n").slice(0, 2)).toEqual([
+      "pi offline",
+      "Backup on: GitHub's machines take tasks until a box is back.",
+    ]);
+  });
+});
+
+describe("findings, as the alert run reads them", () => {
+  it("carries the backup finding through its line, and leaves the line as it was without one", async () => {
+    const { findingsLine, noFindings, backupFound } = await import("../../cli/contracts/index.ts");
+    const { emptyFindings } = await import("../../edge/src/alerts.ts");
+    const none = emptyFindings();
+    expect(noFindings(none)).toBe(true);
+    expect(findingsLine(none)).toBe(
+      '<!-- shipify-findings {"apps":{},"boxes":{},"channels":{},"notes":[],"v":1} -->',
+    );
+    const on = { ...none, backup: "on" as const };
+    expect(noFindings(on)).toBe(false);
+    expect(readFindings(findingsLine(on))).toEqual(on);
+    expect(readFindings(findingsLine({ ...none, backup: "off" }))?.backup).toBe("off");
+    // A value it doesn't know is left out, never the whole thing.
+    expect(
+      readFindings('<!-- shipify-findings {"v":1,"boxes":{"pi":"offline"},"backup":"maybe"} -->'),
+    ).toEqual({ ...none, boxes: { pi: "offline" } });
+    expect(backupFound('{"v":1,"backup":"on"}')).toBe("on");
+    expect(backupFound('{"v":1,"backup":"yes"}')).toBeUndefined();
+    expect(backupFound("not json")).toBeUndefined();
   });
 });

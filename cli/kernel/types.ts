@@ -36,6 +36,9 @@ export interface Said {
   from?: From;
   /** A run's reply: the files it made, by their refs in the web chat's store (ADR 0071). */
   made?: { name: string; ref: string }[];
+  /** The watch's comment that starts a run once more (the door App's again line: task #786, #853):
+   * never your words, so it approves nothing. */
+  again?: true;
 }
 
 /** What started this run. */
@@ -108,6 +111,12 @@ export interface Snapshot {
   project?: Project;
   /** The family read failed: the run is told its project or split is missing from its prompt. */
   familyUnread?: true;
+  /**
+   * A joined split's parts as its join reads them (ADR 0085): each one's body (its brief) and its
+   * newest reply a run wrote (its branch's line, or its answer). Read on the parent only, once
+   * every part has closed.
+   */
+  joined?: Joined[];
   /** The status issue/notebook guards came first; this is a real task. */
   isTask: boolean;
 }
@@ -115,6 +124,12 @@ export interface Snapshot {
 /** A split task and its parts, as the record reads them (ADR 0066). */
 export type Family = RecordFamily;
 export type Part = RecordFamily["parts"][number];
+/** A joined part as the join reads it (ADR 0085): its body, and its newest reply's words. */
+export interface Joined {
+  number: number;
+  body: string;
+  reply?: string;
+}
 
 /** A project you made (ADR 0069): its issue, name, brief, repos and chats. */
 export interface Project {
@@ -160,7 +175,11 @@ export type ThinkWhy =
   /** A part's start (ADR 0066): your `go` on its parent or on it, or the part before it merged. */
   | "sub-task"
   /** The tasks first it waited for closed, and one merged (ADR 0080): it carries on by itself. */
-  | "carry-on";
+  | "carry-on"
+  /** Its last run ended before it finished, and the watch started it once more (task #853). */
+  | "restart"
+  /** Every part of its joined split closed (ADR 0085): this run makes one result from them. */
+  | "join";
 
 export interface Think {
   profile: Profile;
@@ -200,6 +219,11 @@ export interface Think {
   thenAsk?: { was?: string };
   /** A recipe's run: its body, as merged on main, is what the agent is asked. */
   recipe?: { name: string; body: string };
+  /**
+   * A joined part's run (ADR 0085): its `pr` pushes its branch for the join, with no PR, so the
+   * box runs no full checks on it and doesn't bring it up to date with main.
+   */
+  joined?: true;
 }
 
 /** Why the agent stopped before its answer: its clock, your plan's limit, a crash, an answer that
@@ -318,7 +342,11 @@ export type Write =
    * page by the box. A guest's (`guest`, by their id) comes off their memory page alone.
    */
   | { w: "forget"; words: string; guest?: string }
-  | { w: "close"; reason?: "completed" | "not_planned" }
+  /**
+   * `afterPush`: only once this run's push went through (ADR 0085: a joined part closes with its
+   * branch on GitHub, else it stays open and says why).
+   */
+  | { w: "close"; reason?: "completed" | "not_planned"; afterPush?: true }
   | { w: "reopen" }
   | { w: "note"; topic: string; line: string; guest?: string }
   /**
@@ -384,6 +412,7 @@ export type Write =
   /**
    * Kept work: a failed or stopped run's commits wait on the task's branch, and no PR opens.
    * `quiet`: a question's (ADR 0041), whose reply it never changes; a push that fails is logged.
+   * `join`: a joined part's branch (ADR 0085), for the join on that task.
    */
   | {
       w: "push";
@@ -392,6 +421,7 @@ export type Write =
       open: false;
       kind?: undefined;
       quiet?: true;
+      join?: number;
       base?: string;
     }
   | { w: "preview"; repo: string; pr: string }
@@ -407,14 +437,25 @@ export type Write =
   | { w: "dispatch"; job: "run" | "github" }
   /**
    * A split's parts opened as sub-issues of the task, on your `yes` (ADR 0066), and the ready ones,
-   * by their place in `parts`, started (ADR 0080).
+   * by their place in `parts`, started (ADR 0080). `join`: a joined split's (ADR 0085).
    */
-  | { w: "split"; parts: NewPart[]; start: number[] }
+  | { w: "split"; parts: NewPart[]; start: number[]; join?: true }
   /**
-   * A run of one of the task's family: a part your `go` or a merge starts (ADR 0066), or a task
-   * that carries on (ADR 0080). `unstay`: its `staying` off first, so its stay leaves at once.
+   * A run of one of the task's family: a part your `go` or a merge starts (ADR 0066), a task that
+   * carries on (ADR 0080), or a join (ADR 0085). `unstay`: its `staying` off first, so its stay
+   * leaves at once. `afterPush`: only once this run's push went through.
    */
-  | { w: "start"; n: number; unstay?: true }
+  | {
+      w: "start";
+      n: number;
+      unstay?: true;
+      afterPush?: true;
+      /**
+       * A joined split's parent (ADR 0085): started only when a read then finds every part of its
+       * split closed, so the last of parts that close at once starts it.
+       */
+      ifAllClosed?: true;
+    }
   /** Your words copied onto a related task, and its run started (ADR 0080). */
   | { w: "pass"; n: number; words: { id: number; at: string; text: string }[] }
   /**
@@ -431,6 +472,8 @@ export type Write =
       text: string;
       step: string;
       close?: true;
+      /** Only once this run's push went through (a joined part's, ADR 0085). */
+      afterPush?: true;
     }
   | { w: "coming-up" }
   | { w: "react"; comment: number; content: "eyes" | "+1" };

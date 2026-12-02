@@ -6,9 +6,9 @@ doc: [the index](README.md).
 
 ## In one minute
 
-- **What it is:** a command line (`pnpm ship`), the workflows that run it, the edge (a Cloudflare
-  Worker: the door, the watch and the status page), and the projects layer (stacks, the pipeline,
-  playbooks). Agents, tools, chat channels, stacks, checks and recipes plug in, each behind its
+- **What it is:** a command line (`pnpm ship`), the workflows that run it, the edge (two
+  Cloudflare Workers: `shipify`, the door, the watch and the status page; and `shipify-notify`,
+  the notifications, ADR 0082), and the projects layer (stacks, the pipeline, playbooks). Agents, tools, chat channels, stacks, checks and recipes plug in, each behind its
   contract ([plug-ins.md](plug-ins.md)).
 - **Where state lives:** only in git, GitHub and the hosts. There's no Shipify server or database.
 - **Every message lives on a task:** one issue on shipify. Your words reach it from GitHub, or from
@@ -68,6 +68,7 @@ doc: [the index](README.md).
 | `cli/lib/` | `runs.ts` (run details), `notebook.ts`, `repeat.ts` (schedules), `status-issue.ts` (the status task), `tools.ts`, `agents.ts` and `agents/` (the adapters: `claude.ts`, `pi.ts`, `opencode.ts`, `codex.ts`, and the gate: pi's, OpenCode's plugin and Codex's hook), `agent-install.ts` (an agent installed on a box), `intents.ts`, `channels.ts`, `github.ts`, `accounts.ts` (your accounts, and the one a task works on: ADR 0045), `clones.ts`, `plugins/` (each plug-in kind's contract) |
 | `cli/commands/` | the other commands: `plan.ts`, `project.ts`, `evolve.ts`, `workspace.ts`, `upgrade.ts`, `operate.ts`, `box.ts`, `bot.ts`, `setup.ts`, `add.ts`, `doctor.ts`, `plugins.ts` (`plugins`, `selftest`), `tools.ts`, `notebook.ts`, `watch.ts` |
 | `edge/` | the edge Worker: the door (`door-in.ts`, `door-out.ts`, `files.ts`, `chat.ts`), the chat channels' adapters (`channels/`), the watch, the status page (`page.ts`, `access.ts`), the web chat (`web/`, and its page in `public/admin/chat/`, its diagram frame in `public/draw/`, its notifications' pictures in `public/note/`), and its PC-side setup in `edge/setup/` |
+| `notify/` | notify, the edge's second Worker (`shipify-notify`, ADR 0082): notifications now or at a set time for the web chat and for apps. `src/box.ts` (one app's key, devices, alerts and alarm), `src/calls.ts` (its two ways in, `Notify` and `Page`), `src/when.ts` (times in a zone), `src/out/webpush.ts` (Web Push). It imports nothing outside its folder, so it can move out |
 | `recipes/` | recipes, repeats kept as files ([recipes.md](recipes.md)); `examples/` to copy |
 | `.github/workflows/` | `task.yml` (jobs `run` and `github`), `watch.yml` (due, cleanup, alert), `ci.yml` (checks, the edge's deploy, releases), `update.yml` (a new Shipify version, as a PR) |
 | `intents.json` | what you can ask: six intents, the chat commands, the help, the fixed words |
@@ -203,8 +204,10 @@ You write `new: a tip calculator`.
 - **A due run** (`ship watch due`) starts each due task's own run, keeps recipes and their tasks in
   step, keeps "Coming up" on the status task, and starts each box's weekly clean-up
   (`ship watch cleanup <box>`).
-- **A box** runs what the queue hands it. Only slots labelled `sandbox` take `run` jobs; `box add`
-  adds that label once the sandbox checks out ([box-setup.md](box-setup.md)).
+- **A box** runs what the queue hands it, or GitHub's machine while no box is online (ADR 0083,
+  [box-setup.md](box-setup.md#when-no-box-is-online-githubs-machines)). Only slots labelled
+  `sandbox` take `run` jobs; `box add` adds that label once the sandbox checks out
+  ([box-setup.md](box-setup.md)).
 
 ## Where everything is remembered
 

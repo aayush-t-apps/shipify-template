@@ -37,14 +37,9 @@ const KINDS = [
   {
     kind: "channel",
     dir: "edge/src/channels",
-    // The channel kit: the contract, the edge's env, and for a chat read in place Web Push and the
-    // file store (R2, ADR 0069).
-    contract: [
-      "edge/src/channels/channel.ts",
-      "edge/src/env.ts",
-      "edge/src/push.ts",
-      "edge/src/store.ts",
-    ],
+    // The channel kit: the contract, the edge's env (notify's calls among it, ADR 0082), and for a
+    // chat read in place the file store (R2, ADR 0069).
+    contract: ["edge/src/channels/channel.ts", "edge/src/env.ts", "edge/src/store.ts"],
     registry: "edge/src/channels/index.ts",
   },
   {
@@ -70,8 +65,31 @@ describe("rule 1 and 2: a plug-in imports only its contract, cli/contracts and N
         }
       });
 
-  it("Web Push, in the channel kit, imports nothing: it knows the standards, not Shipify", () => {
-    expect(importsOf("edge/src/push.ts")).toEqual([]);
+  it("notify's Web Push imports nothing: it knows the standards, not Shipify", () => {
+    expect(importsOf("notify/src/out/webpush.ts")).toEqual([]);
+  });
+
+  it("notify imports nothing outside notify/ (and the runtime's own), so it can move out with its folder", () => {
+    for (const file of files("notify"))
+      for (const spec of importsOf(file)) {
+        const to = target(file, spec);
+        expect(
+          to === "cloudflare:workers" || to.startsWith("notify/"),
+          `${file} imports ${spec}`,
+        ).toBe(true);
+      }
+  });
+
+  it("the edge reaches notify only through its calls' types: notify/src/api.ts, as types", () => {
+    for (const file of files("edge"))
+      for (const m of readFileSync(join(ROOT, file), "utf8").matchAll(
+        /^\s*(import|export)(\s+type)?\s[^;]*?\sfrom\s+["']([^"']+)["']/gms,
+      )) {
+        const to = target(file, m[3] ?? "");
+        if (!to.startsWith("notify/")) continue;
+        expect(to, `${file} imports ${m[3]}`).toBe("notify/src/api.ts");
+        expect(m[2], `${file} imports ${m[3]} as types`).toBeTruthy();
+      }
   });
 
   it("the file store, in the channel kit, imports only the edge's env", () => {

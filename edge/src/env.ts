@@ -3,8 +3,10 @@
 // the rest are plain values ci.yml's deploy passes from shipify's variables. A route
 // that's missing what it needs answers 503 and logs the names, never a value.
 import { fileRefOf, type Logger, logger, WEB_FILE_REF } from "../../cli/contracts/index.ts";
+import type { NotifyCalls } from "../../notify/src/api.ts";
 import pkg from "../../package.json" with { type: "json" };
-import { type Device, deviceOf } from "./push.ts";
+
+export type { Alert, DeviceSeen, NotifyCalls } from "../../notify/src/api.ts";
 
 export interface Env {
   /** The commit deployed (ci.yml), shown by /health. */
@@ -28,14 +30,10 @@ export interface Env {
   SHIPIFY_OWNER_ID?: string;
   /** Secret: the door App's private key, PKCS#8 PEM (door setup converts GitHub's PKCS#1). */
   SHIPIFY_DOOR_APP_KEY?: string;
-  /**
-   * Secret, optional: what the web chat's notifications are signed with (ADR 0050), a P-256 key as
-   * a JWK (`ship add webchat`). Without it, the chat works and notifies no one.
-   */
-  WEB_PUSH_KEY?: string;
-  // Three bindings beside these strings, read only by the web chat (ADR 0036, ADR 0069): BUCKET, its
-  // files in R2 (bucketOf, below); FILES, its Workers KV store, for model picks and devices only
-  // (kvOf); and ASSETS, its page's files (web/routes.ts). All optional.
+  // Four bindings beside these strings, read only by the web chat (ADR 0036, ADR 0069, ADR 0082):
+  // BUCKET, its files in R2 (bucketOf, below); FILES, its Workers KV store, for model picks only
+  // (kvOf); ASSETS, its page's files (web/routes.ts); and NOTIFY, notify's Worker, which holds its
+  // notifications' key and devices (notifyOf). All optional.
   /** Each chat channel's secrets, by the names its adapter `needs` (`ship add <channel>` sets them). */
   [secret: string]: string | undefined;
 }
@@ -138,9 +136,9 @@ export const ownProof = async (env: Env, channel: string) => {
 // ---------------------------------------------------------------- the web chat's stores
 
 /**
- * As much of Workers KV as the edge uses, bound as FILES (ADR 0036): your model (model.ts) and the
- * devices a chat notifies (below), each one key read whole, never a listing. It held the web
- * chat's files till ADR 0069 moved them to R2 (store.ts).
+ * As much of Workers KV as the edge uses, bound as FILES (ADR 0036): your model (model.ts), one key
+ * read whole, never a listing. It held the web chat's files till ADR 0069 moved them to R2
+ * (store.ts), and the devices it notifies till ADR 0082 moved them to notify.
  */
 export interface Kv {
   get(key: string, type: "stream"): Promise<ReadableStream | null>;
@@ -203,48 +201,17 @@ export const obj = (v: unknown) =>
 
 export const int = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v);
 
-// ---------------------------------------------------------------- the devices a chat notifies
-
-/** A device kept for a chat's notifications (ADR 0050), and since when (ms). */
-export interface Kept extends Device {
-  at: number;
-}
-/** The most devices a chat keeps: a sixth replaces the oldest. */
-export const MOST_DEVICES = 5;
-const devicesKey = (channel: string, chat: string) => `push:${channel}:${chat}`;
-
-/** A chat's devices, oldest first: one read, never a listing. A list that doesn't read is none. */
-export async function devicesOf(kv: Kv, channel: string, chat: string): Promise<Kept[]> {
-  const s = await kv.get(devicesKey(channel, chat), "stream");
-  if (!s) return [];
-  let raw: unknown;
-  try {
-    raw = JSON.parse(await new Response(s).text());
-  } catch {
-    return [];
-  }
-  return (Array.isArray(raw) ? raw : [])
-    .flatMap((x) => {
-      const o = obj(x);
-      const d = deviceOf({ endpoint: o?.endpoint, keys: { p256dh: o?.p256dh, auth: o?.auth } });
-      return d && int(o?.at) ? [{ ...d, at: o.at }] : [];
-    })
-    .slice(-MOST_DEVICES);
-}
+// ---------------------------------------------------------------- notifications
 
 /**
- * Keeps a chat's devices, the newest MOST_DEVICES. KV takes one write a second to a key: another
- * in that second throws, as any write the store refuses does.
+ * notify (ADR 0082), bound as NOTIFY with its way in `Notify` and `props.app` "shipify": it keeps
+ * the devices each chat notifies, and the key they subscribe with. The edge names a chat it took
+ * from the sign-in, never one a request names. Undefined without the binding.
  */
-export async function keepDevices(kv: Kv, channel: string, chat: string, devices: Kept[]) {
-  const list = devices.slice(-MOST_DEVICES).map(({ endpoint, p256dh, auth, at }) => ({
-    endpoint,
-    p256dh,
-    auth,
-    at,
-  }));
-  await kv.put(devicesKey(channel, chat), JSON.stringify(list));
-}
+export const notifyOf = (env: Env): NotifyCalls | undefined => {
+  const n = (env as unknown as { NOTIFY?: NotifyCalls }).NOTIFY;
+  return n && typeof n.send === "function" ? n : undefined;
+};
 
 /** A tick spent its subrequests (github.ts: budgeted): every caller lets it through. */
 export class BudgetSpent extends Error {

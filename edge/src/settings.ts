@@ -2,14 +2,19 @@
 //   its variables  who's who (SHIPIFY_PEOPLE), the owner, the kill switch (SHIPIFY_DOOR=closed)
 //                  the key dates the watch reminds you of (SHIPIFY_KEY_DATES) and the status
 //                  page's Access application (SHIPIFY_ACCESS), each box's console
-//                  (SHIPIFY_CONSOLES), your time zone (SHIPIFY_TIME_ZONE), in one listing
-//   its runners    the boxes, online or not
+//                  (SHIPIFY_CONSOLES), your time zone (SHIPIFY_TIME_ZONE), the backup switch
+//                  (SHIPIFY_BACKUP, ADR 0083), in one listing
+//   its runners    the boxes, online or not (and, while a box looks offline, the jobs in progress:
+//                  a slot that runs one is up, task #876)
 //   its status task  the record the due run writes (cli/contracts/watch.ts: RecordSeen)
 // Every value is checked before it's used; a list that doesn't read is nobody, never everybody.
 import {
+  atWork,
   BOX_LABEL,
+  boxDown,
   boxOf,
   holdsRecord,
+  type JobOn,
   inboxTopic,
   LIBRARY_LABEL,
   type PageSeen,
@@ -18,7 +23,11 @@ import {
   pickStatusIssue,
   type RecordSeen,
   readRecordSeen,
+  RUNS_AT_WORK,
+  runJobsPath,
+  runsAtWorkPath,
   STATUS_LABEL,
+  slotUp,
   useDefaultAgent,
   useTimeZone,
   waitingItems,
@@ -27,7 +36,7 @@ import {
 import { type AccessApp, parseAccess } from "./access.ts";
 import { cached, stale } from "./cache.ts";
 import { channelOf } from "./channels/index.ts";
-import { type Env, obj } from "./env.ts";
+import { BudgetSpent, type Env, obj } from "./env.ts";
 import type { GitHub } from "./github.ts";
 
 /** One person in SHIPIFY_PEOPLE: their name and their id on each channel. */
@@ -113,6 +122,8 @@ export interface Settings {
   timeZone?: string;
   /** SHIPIFY_AGENT: the agent a task runs when nothing picks one (the menus' default too). */
   agent?: string;
+  /** SHIPIFY_BACKUP is "github": no box is online, so GitHub's machines take the runs (ADR 0083). */
+  backup: boolean;
 }
 
 /** Box consoles, kept to box names and https addresses. */
@@ -188,6 +199,7 @@ export async function settings(gh: GitHub, now: number): Promise<Settings> {
         ),
         ...(vars.SHIPIFY_TIME_ZONE?.trim() ? { timeZone: vars.SHIPIFY_TIME_ZONE.trim() } : {}),
         ...(vars.SHIPIFY_AGENT?.trim() ? { agent: vars.SHIPIFY_AGENT.trim() } : {}),
+        backup: (vars.SHIPIFY_BACKUP ?? "").trim() === "github",
       };
     },
     now,
@@ -346,7 +358,7 @@ export interface Box {
   busy: number;
 }
 
-/** Each box, from shipify's runners: online when any of its slots is. */
+/** Each box, from shipify's runners: online when any of its slots is up (slotUp). */
 export function toBoxes(runners: RawRunner[]): Box[] {
   const groups = new Map<string, RawRunner[]>();
   for (const r of runners.filter((x) => x.labels.some((l) => l.name === BOX_LABEL))) {
@@ -355,7 +367,7 @@ export function toBoxes(runners: RawRunner[]): Box[] {
   }
   return [...groups]
     .map(([name, slots]) => {
-      const online = slots.filter((r) => r.status === "online");
+      const online = slots.filter(slotUp);
       return {
         name,
         online: online.length > 0,
@@ -373,16 +385,40 @@ const plain =
   (path) =>
     gh.json("GET", path);
 
-/** shipify's runners, as they are now (or within `ms`). */
+/**
+ * shipify's runners, as they are now (or within `ms`). While a box has no slot up on GitHub's list,
+ * the jobs in progress are read too: a slot one runs on is busy (atWork, task #876).
+ */
 export const runners = (gh: GitHub, now: number, ms = 0, get: Get = plain(gh)) =>
   cached(
     `runners:${gh.repo}`,
     ms,
-    async () =>
-      (await get<{ runners?: RawRunner[] }>(`repos/${gh.repo}/actions/runners?per_page=100`))
-        .runners ?? [],
+    async () => {
+      const list =
+        (await get<{ runners?: RawRunner[] }>(`repos/${gh.repo}/actions/runners?per_page=100`))
+          .runners ?? [];
+      return boxDown(list) ? atWork(list, await jobsNow(gh, get)) : list;
+    },
     now,
   );
+
+/** The jobs of the runs in progress (RUNS_AT_WORK at most); none when GitHub won't say. */
+async function jobsNow(gh: GitHub, get: Get): Promise<JobOn[]> {
+  try {
+    const runs =
+      (await get<{ workflow_runs?: { id: number }[] }>(runsAtWorkPath(gh.repo))).workflow_runs ??
+      [];
+    const jobs = await Promise.all(
+      runs
+        .slice(0, RUNS_AT_WORK)
+        .map((r) => get<{ jobs?: JobOn[] }>(runJobsPath(gh.repo, r.id)).then((j) => j.jobs ?? [])),
+    );
+    return jobs.flat();
+  } catch (e) {
+    if (e instanceof BudgetSpent) throw e;
+    return [];
+  }
+}
 
 // ---------------------------------------------------------------- the status task
 

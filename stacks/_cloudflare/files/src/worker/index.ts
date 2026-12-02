@@ -6,12 +6,24 @@
 // The one exception: the Durable Object classes, which the runtime needs as named exports.
 // #endif
 import * as entry from "./app";
+// #if OPTION_NOTIFY
+import { notify } from "./notify";
+// #endif
 
 type Scheduled = ExportedHandlerScheduledHandler<entry.Env>;
 const { scheduled } = entry as unknown as { scheduled?: Scheduled };
 
 export default {
+  // #if !OPTION_NOTIFY
   fetch: entry.app.fetch,
+  // #endif
+  // #if OPTION_NOTIFY
+  // Notifications (AGENTS.md, "Notifications"): /api/notify/ is the stack's, the rest the app's.
+  fetch: (req, env, ctx) =>
+    new URL(req.url).pathname.startsWith("/api/notify/")
+      ? notify(req, env)
+      : entry.app.fetch(req, env, ctx),
+  // #endif
   ...(scheduled ? { scheduled } : {}),
 } satisfies ExportedHandler<entry.Env>;
 // #if OPTION_DO

@@ -36,6 +36,12 @@ export const STAY_IDLE_MINUTES = 30;
  * as in a long work run.
  */
 export const JOB_MINUTES = 460;
+/**
+ * The same job on GitHub's machine (ADR 0083): GitHub stops a job there at 6 hours, whatever its
+ * `timeout-minutes`. A backup run never stays (GitHub bills every idle minute): its clocks alone
+ * fit in this (tests/workflows.test.ts).
+ */
+export const HOSTED_JOB_MINUTES = 360;
 /** Of the job, kept from a stay: the setup before plan read the task, the last turn's decide and
  * apply, and the label off. */
 const JOB_MARGIN_MINUTES = 15;
@@ -93,9 +99,9 @@ export function staysAfter(
 ): boolean {
   if (minutes <= 0 || p.do !== "think" || p.think.check) return false;
   // Your words, however its job started: a stay's handover is a dispatch too. A repeat's isn't,
-  // nor a part's start (ADR 0066), nor a task's carry-on (ADR 0080): each frees its slot.
-  if (p.think.why === "scheduled" || p.think.why === "sub-task" || p.think.why === "carry-on")
-    return false;
+  // nor a part's start (ADR 0066), a task's carry-on (ADR 0080) or a join (ADR 0085): each frees
+  // its slot.
+  if (["scheduled", "sub-task", "carry-on", "join"].includes(p.think.why)) return false;
   // A task your words reopened is open: plan opened it, or apply does before the stay.
   const reopens = p.writes?.some((w) => w.w === "reopen");
   if ((s.issue.state !== "open" && !reopens) || !meta?.session) return false;

@@ -3,8 +3,9 @@
 // console works; nothing here is Cockpit-only. `box remove` takes a box's own out; a box GitHub
 // dropped (14 days off, or removed there) left its link, so the status task's github job takes out
 // each whose box has no runner on GitHub (task #803).
-import { BOX_LABEL, boxOf } from "../contracts/index.ts";
-import { ghJson, ghRun } from "./github.ts";
+import { boxesUp } from "../contracts/index.ts";
+import { type BoxRunner, readRunners } from "./backup.ts";
+import { ghRun } from "./github.ts";
 import { ShipError } from "./output.ts";
 
 export const CONSOLES = "SHIPIFY_CONSOLES";
@@ -46,15 +47,16 @@ export function keepConsoles(repo: string, all: Record<string, string>, token?: 
     throw new ShipError(`${CONSOLES} not written: ${r.stderr.trim().slice(0, 200)}`);
 }
 
-/** The boxes GitHub has: each box runner's box (ADR 0020), offline ones too. */
-export function boxesOnGitHub(repo: string, token?: string): Set<string> {
-  const { runners } = ghJson<{ runners: { name: string; labels: { name: string }[] }[] }>(
-    ["api", `repos/${repo}/actions/runners?per_page=100`],
-    token ? { token } : {},
-  );
-  return new Set(
-    runners.filter((r) => r.labels.some((l) => l.name === BOX_LABEL)).map((r) => boxOf(r)),
-  );
+/**
+ * The boxes GitHub has: each box runner's box (ADR 0020), offline ones too. From the runners the
+ * job read already (the backup switch's), else one read.
+ */
+export function boxesOnGitHub(
+  repo: string,
+  token?: string,
+  runners: BoxRunner[] = readRunners(repo, token),
+): Set<string> {
+  return new Set(boxesUp(runners).keys());
 }
 
 /** The consoles of boxes gone from GitHub, by name. */

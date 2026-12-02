@@ -11,9 +11,9 @@ import { REPOS_PERMISSIONS } from "../cli/commands/bot.ts";
 import { permissionsRule, prRules, setupRule, setupVersionOf } from "../cli/commands/workspace.ts";
 import { NEEDS_YOU_LABEL } from "../cli/contracts/labels.ts";
 import { GIVE_UP_MS } from "../cli/kernel/decide.ts";
-import { agentOf, agentRepos, keyRunsOut } from "../cli/kernel/run.ts";
-import { JOB_MINUTES } from "../cli/kernel/stay.ts";
-import { FINISH_MINUTES, THINK_MINUTES } from "../cli/kernel/think.ts";
+import { agentCache, agentOf, agentRepos, keyRunsOut } from "../cli/kernel/run.ts";
+import { HOSTED_JOB_MINUTES, JOB_MINUTES } from "../cli/kernel/stay.ts";
+import { FINISH_MINUTES, THINK_HOSTED_MINUTES, THINK_MINUTES } from "../cli/kernel/think.ts";
 import { STALE_RUN_MS } from "../cli/lib/sandbox.ts";
 import type { Plan, Snapshot } from "../cli/kernel/types.ts";
 import { NODE_MAJOR } from "../cli/lib/node-support.ts";
@@ -39,6 +39,8 @@ const dir = join(ROOT, ".github", "workflows");
 const BUILT = 'node "$SHIPIFY_COPY/cli/dist/ship.mjs"';
 /** The read key after think: its own when think ran long, else plan's (task #785). */
 const AFTER_THINK = `\${{ steps.apply_token.outputs.token || steps.read.outputs.token }}`;
+/** The agent's read key: plan's when plan named no repos (a talk run), else its own (ADR 0081). */
+const AGENT_READ = `\${{ steps.plan.outputs.repos == '' && steps.read.outputs.token || steps.agent_token.outputs.token }}`;
 type Step = {
   name?: string;
   id?: string;
@@ -108,8 +110,76 @@ describe("task.yml (ADR 0031)", () => {
 
   it("has two jobs: a run on a sandbox box, and the github job on GitHub's machines", () => {
     expect(Object.keys(t.jobs).sort()).toEqual(["github", "run"]);
-    expect(run["runs-on"]).toEqual(["self-hosted", "shipify-box", "sandbox"]);
+    // A box's sandbox slot, or GitHub's arm64 machine while no box is online (ADR 0083): one
+    // variable, read as the run starts, its Ubuntu named (never `latest`).
+    expect(run["runs-on"]).toBe(
+      `\${{ vars.SHIPIFY_BACKUP == 'github' && 'ubuntu-24.04-arm' || fromJSON('["self-hosted","shipify-box","sandbox"]') }}`,
+    );
     expect(github["runs-on"]).toBe("ubuntu-latest");
+  });
+
+  it("on GitHub's machine, sets itself up in steps a box skips: box setup's Node, Actions' cache, the sandbox layer (ADR 0083)", () => {
+    const hosted = run.steps.filter((s) => s.if?.includes("runner.environment == 'github-hosted'"));
+    expect(hosted.map((s) => s.name)).toEqual([
+      "Node and pnpm, as on a box (GitHub's machine)",
+      "Shipify's CLI from Actions' cache (GitHub's machine)",
+      "Shipify's CLI into Actions' cache, as soon as it's built (GitHub's machine, main only)",
+      "The agent's CLI from Actions' cache (GitHub's machine)",
+      "The agent's CLI into Actions' cache, before the agent (GitHub's machine, main only)",
+      "The sandbox layer and its check (GitHub's machine, a run that thinks)",
+    ]);
+    // Each only there: every step that names an action besides the token's runs only there.
+    for (const s of run.steps.filter((x) => x.uses && !x.uses.includes("create-github-app-token")))
+      expect(s.if, s.name).toContain("runner.environment == 'github-hosted'");
+    // Box setup's own Node and pnpm, before the CLI is built: every step and the agent run them.
+    const node = run.steps.findIndex((s) => s.run === "sudo SHIPIFY_LAYER=node bash box/setup.sh");
+    expect(node).toBe(1);
+    // The sandbox layer only for a run that thinks, right before its think: after every step that
+    // writes the machine's tools (the CLI, the agent's CLI and their cache), as it closes them.
+    const layer = run.steps.findIndex((s) => s.run?.includes("SHIPIFY_LAYER=sandbox"));
+    const layerStep = run.steps[layer] as Step;
+    expect(layerStep.if).toBe(
+      "runner.environment == 'github-hosted' && steps.plan.outputs.do == 'think'",
+    );
+    expect(layerStep.run).toBe(
+      'sudo SHIPIFY_LAYER=sandbox SHIPIFY_WALLS="$RUNNER_TEMP $GITHUB_WORKSPACE" bash "$SHIPIFY_COPY/box/setup.sh"',
+    );
+    expect(layer).toBe(at("think") - 1);
+    // Cache entries: written only from main, each right after it's made, never after the agent.
+    const saves = run.steps.filter((s) => s.uses?.startsWith("actions/cache/save@"));
+    expect(saves).toHaveLength(2);
+    for (const s of saves) {
+      expect(s.if).toContain("github.ref == 'refs/heads/main'");
+      expect(run.steps.indexOf(s)).toBeLessThan(layer);
+    }
+    // Restores and saves name the same entry: the CLI by commit, the agent by its pin's path.
+    const restores = run.steps.filter((s) => s.uses?.startsWith("actions/cache/restore@"));
+    expect(restores.map((s) => s.with?.key)).toEqual(saves.map((s) => s.with?.key));
+    expect(restores.map((s) => s.with?.path)).toEqual(saves.map((s) => s.with?.path));
+    // The agent's entry is plan's word for it, the path its install has in the tool cache.
+    expect(step("agent_cache").with?.path).toBe(
+      `\${{ runner.tool_cache }}/\${{ steps.plan.outputs.agent_cache }}`,
+    );
+  });
+
+  it("names each agent's install in the tool cache for its cache entry: one per agent and pin (ADR 0083)", () => {
+    for (const [id, entry] of Object.entries(readExecutors())) {
+      if (!entry || typeof entry !== "object" || !("install" in entry) || !entry.install) continue;
+      const i = entry.install as { dir?: string; version: string };
+      expect(agentCache(id), id).toBe(`${i.dir ?? id}/${i.version}`);
+      expect(agentCache(id)).toMatch(/^[a-z][a-z0-9_-]{0,40}\/[0-9A-Za-z][0-9A-Za-z._-]{0,40}$/);
+    }
+    expect(agentCache("")).toBe("");
+  });
+
+  it("fits a backup run's clocks in GitHub's 6 hours, with room for its own setup (ADR 0083)", () => {
+    // think there (the agent's shorter clock, no turn to wait for), plan's follow of a deploy, and
+    // about 15 for setup, decide and apply; never a stay. And 5 more for that machine's own setup
+    // (Node and pnpm, Actions' cache, the sandbox layer: about 2).
+    expect(THINK_HOSTED_MINUTES + GIVE_UP_MS / 60_000 + 15).toBeLessThanOrEqual(
+      HOSTED_JOB_MINUTES - 5,
+    );
+    expect(HOSTED_JOB_MINUTES).toBe(360);
   });
 
   it("downloads no checkout or setup-node on a box: the box's Node, Shipify fetched only when needed (ADR 0057)", () => {
@@ -238,8 +308,7 @@ describe("task.yml (ADR 0031)", () => {
     // stay's does (ADR 0059); the sandbox keeps it from the agent (sandbox.test.ts).
     // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression
     expect(env.SHIPIFY_ISSUES_TOKEN).toBe("${{ github.token }}");
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression
-    expect(env.GH_TOKEN).toBe("${{ steps.agent_token.outputs.token }}");
+    expect(env.GH_TOKEN).toBe(AGENT_READ);
     // The chosen agent's login alone (plan names the secret: an agent's login or its gateway's key).
     // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression
     expect(env.SHIPIFY_AGENT_LOGIN).toBe("${{ secrets[steps.plan.outputs.login] }}");
@@ -292,12 +361,20 @@ describe("task.yml (ADR 0031)", () => {
     expect(step("apply_token").with?.repositories).toBeUndefined();
     const perms = (id: string) =>
       Object.entries(step(id).with ?? {}).filter(([k]) => k.startsWith("permission-"));
-    // The agent's tokens read a PR's checks too, for "why did they fail?" (on request only).
-    expect(perms("agent_token")).toEqual([...perms("read"), ["permission-checks", "read"]]);
-    expect(perms("apply_token")).toEqual(perms("read"));
-    // A step's token, as a GitHub Actions expression.
-    const token = (id: string) => `\${{ steps.${id}.outputs.token }}`;
-    expect(step("think").env?.SHIPIFY_AGENT_READ_TOKEN).toBe(token("agent_token"));
+    // Every read token in the job reads the same: a PR's checks too, for "why did they fail?" (on
+    // request only), so plan's can be a talk run's agent's (ADR 0081).
+    expect(perms("read")).toContainEqual(["permission-checks", "read"]);
+    for (const id of ["agent_token", "apply_token", "stay_token", "stay_apply_token"])
+      expect(perms(id), id).toEqual(perms("read"));
+    // The agent's own token only when plan names its repos (a work run, a read run, a guest's,
+    // another account's); a talk run's agent, with empty `repos`, reads with plan's, which reads
+    // every project as its own would. Plan's never stands in for an agent token that failed.
+    expect(step("agent_token").if).toBe(
+      "steps.plan.outputs.do == 'think' && steps.plan.outputs.repos != '' && vars.SHIPIFY_BOT_CLIENT_ID != ''",
+    );
+    expect(step("agent_token")["continue-on-error"]).toBeUndefined();
+    for (const k of ["SHIPIFY_AGENT_READ_TOKEN", "SHIPIFY_READ_TOKEN", "GH_TOKEN"])
+      expect(step("think").env?.[k], k).toBe(AGENT_READ);
     // Decide and apply's own only when think ran long (it says so); plan's otherwise, the same
     // permissions, so a box run, a talk run and a short one mint one read token fewer.
     expect(step("apply_token").if).toBe(
@@ -671,6 +748,29 @@ describe("task.yml (ADR 0031)", () => {
   });
 });
 
+describe("ci.yml's sandbox check on GitHub's arm64 machine (ADR 0083)", () => {
+  const ci = wf("ci.yml");
+  const t = wf("task.yml");
+  const job = ci.jobs.sandbox as Job;
+  it("runs box setup's Node and sandbox layer with its check as a backup run does, with no key, only when they changed", () => {
+    expect(job["runs-on"]).toBe("ubuntu-24.04-arm");
+    expect(job.if).toBe("needs.verify.outputs.sandbox == 'true'");
+    const steps = (t.jobs.run as Job).steps;
+    const node = steps.find((s) => s.run?.includes("SHIPIFY_LAYER=node"));
+    const layer = steps.find((s) => s.run?.includes("SHIPIFY_LAYER=sandbox"));
+    // The same commands, in the same order, from the checkout in place of the run's copy.
+    expect(job.steps.slice(-2).map((s) => s.run)).toEqual([
+      node?.run,
+      layer?.run?.replace('"$SHIPIFY_COPY/box/setup.sh"', "box/setup.sh"),
+    ]);
+    expect(JSON.stringify(job)).not.toMatch(/secrets\.|create-github-app-token/);
+    const changed = (ci.jobs.verify as Job).steps.find((s) => s.id === "changed")?.run ?? "";
+    expect(changed).toContain(
+      "grep -qE '^box/setup\\.sh$|^\\.github/workflows/task\\.yml$'; then\n  echo \"sandbox=true\"",
+    );
+  });
+});
+
 describe("ci.yml's release (ADR 0047, ADR 0055)", () => {
   const job = wf("ci.yml").jobs.release as Job;
   const run = job.steps.find((s) => s.name === "Tag and release")?.run ?? "";
@@ -723,6 +823,18 @@ describe("watch.yml (ADR 0031)", () => {
   it("its clean-up runs only on its box, never on GitHub's machines or your PC", () => {
     expect(String(job["runs-on"])).toContain(
       "inputs.run == 'cleanup' && fromJSON(format('[\"self-hosted\",\"box-{0}\"]', inputs.box))",
+    );
+  });
+  it("runs a due run on GitHub's machine while no box is online, after the clean-up's and the alert's own rules (ADR 0083)", () => {
+    const on = String(job["runs-on"]);
+    const due =
+      "vars.SHIPIFY_BACKUP == 'github' && (github.event_name == 'push' || github.event.label.name == 'watch:due' || inputs.run == 'due') && 'ubuntu-24.04-arm'";
+    expect(on).toContain(due);
+    expect(on.indexOf("inputs.run == 'cleanup'")).toBeLessThan(on.indexOf(due));
+    expect(on.indexOf("'watch:alert-github' && 'ubuntu-latest'")).toBeLessThan(on.indexOf(due));
+    // Its due run's condition is the RUN env's own.
+    expect(String(job.env?.RUN)).toContain(
+      "github.event_name == 'push' || github.event.label.name == 'watch:due' || inputs.run == 'due'",
     );
   });
 });

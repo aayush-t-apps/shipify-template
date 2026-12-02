@@ -24,7 +24,9 @@ is `pnpm exec vitest run <file>`), the quick checks (format, lint, types) and `<
 --check`. Never run the box's full set yourself (`make verify`, `pnpm verify`, a project's whole
 `make test`): the box runs it once, right after you, and a second run on a shared box only doubles
 the minutes and slows the other runs. "FULL" below means the whole command that proves your claim,
-not the whole suite, even when you have time for it.
+not the whole suite, even when you have time for it. A change under the core's own folders also
+touches the core's rule tests (`tests/core.test.ts` and `tests/architecture.test.ts`): they hold
+every file there, comments too, to words the core may not name.
 
 ## The Gate Function
 
@@ -66,6 +68,7 @@ Skip any step = lying, not verifying
 - **A file you hand over:** put it in your out folder and name it in the files list. Say so only when both are done.
 - **A file an earlier reply named:** open it and check it has what the reply said before you build on it.
 - **A PR you ask for again:** read its description on GitHub before you say its kind changed. Its commits can update while its description and task line stay as they were.
+- **What a PR's merge will do:** read the footer the box wrote on GitHub ("Closes" or "Part of") before you tell the owner. It can differ from the kind you asked for.
 
 ## Red Flags - STOP
 

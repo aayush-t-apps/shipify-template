@@ -91,6 +91,14 @@ starts them with its `task` tool, in its own process, so Shipify's gate checks t
 - **Not turned on:** Claude Code's agent teams (they don't run headless), its workflows (a
   permission rule, and many times the tokens on the one plan every slot shares), and pi's helper
   extension (a pi it starts wouldn't carry the gate).
+- **Helpers, or a joined split** (ADR 0085): helpers share one run's slot, clone, clock and key
+  hour, and cost no runs more: they're the fit for reading, research and reviews that fit one run.
+  Wide work that doesn't fit one run (many files of one repo, or a question with several long
+  angles) is a joined split: its parts run at the same time on any free slot, each with helpers of
+  its own, and a join run makes one PR or one answer ([tasks.md](tasks.md#joined-one-result-from-many-parts)).
+  Six baseline plans (ADR 0085) found agents already use helpers well with no skill: a scope and
+  "change no files" for each, every finding checked, a lighter model for fact-finding, none for a
+  small fix.
 
 ## The agents
 
@@ -444,6 +452,10 @@ The listed models are a few of hundreds. The rest are found by a word, on any ch
   run that finds the mark only puts it on the `PATH`: no lock, no walk of its files and no start
   (pi's `--version` alone takes 3–4 s on a Pi). One that finds an install without it (stopped
   halfway, its program there but cut short) removes it and installs again.
+- **On GitHub's machine** (ADR 0083, while no box is online): no install is kept between runs, so
+  the agent's CLI comes from Actions' cache, one entry per agent and pin (plan's `agent_cache`:
+  `<dir>/<version>`). A miss installs it as above, and a run on main saves it before the agent
+  starts, so the agent never holds the cache's token. A run with no agent skips it.
 - <a id="a-run-with-no-login-stops-at-once"></a>**A run with no login stops at once** (ADR 0078):
   when the agent's login (its own secret, or its gateway's key) isn't set, the run stops before
   the clone and the agent (`loginMissing` in `cli/kernel/think.ts`), and its Failed reply says

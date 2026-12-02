@@ -702,7 +702,11 @@ describe("the status issue (ADR 0017, ADR 0019)", () => {
     const s = fresh();
     setBox(s, "homepi", [], "2026-10-01T16:30:00Z");
     const said = applyFindings(s, findings, "2026-10-01T18:00:00Z");
-    expect(said).toContain("**homepi** is offline");
+    // Its only box: GitHub's machines take the tasks meanwhile (ADR 0083), never "runs wait".
+    expect(said).toContain(
+      "**homepi** is offline. GitHub's machines take tasks while no box is online (the backup).",
+    );
+    expect(said).not.toContain("24 hours");
     expect(said).toContain("**spotter** isn't answering its health check");
     // playground was never reported failing: "fine" is nothing new.
     expect(said).not.toContain("playground");
@@ -719,6 +723,29 @@ describe("the status issue (ADR 0017, ADR 0019)", () => {
     expect(renderStatusIssue(s, "UTC")).toContain("- **Apps:** none failing");
     // A new box joins quietly; a removed one goes, with its clean-up.
     expect(applyFindings(s, { boxes: { pi2: "online" }, apps: {} })).toBeUndefined();
+    // One box of two offline: the other takes its tasks.
+    expect(applyFindings(s, { boxes: { homepi: "offline" }, apps: {} })).toBe(
+      "- **homepi** is offline. Your other boxes take its tasks.",
+    );
+    applyFindings(s, { boxes: { homepi: "online" }, apps: {} });
+    // The backup switch started: its own message says the box offline or back, so the alert
+    // leaves that line to it (ADR 0084), and keeps the rest. Recent has both.
+    const sw = fresh();
+    setBox(sw, "homepi", [], "2026-10-01T16:30:00Z");
+    expect(
+      applyFindings(
+        sw,
+        { boxes: { homepi: "offline" }, apps: { spotter: "failing" } },
+        "2026-10-01T18:00:00Z",
+        "on",
+      ),
+    ).toBe("- **spotter** isn't answering its health check: it failed twice, a minute apart.");
+    expect(sw.boxes.homepi?.offline).toBe("2026-10-01T18:00:00Z");
+    expect(
+      applyFindings(sw, { boxes: { homepi: "online" }, apps: {} }, undefined, "off"),
+    ).toBeUndefined();
+    expect(sw.boxes.homepi?.offline).toBeUndefined();
+    expect(renderStatusIssue(sw, "UTC")).toContain("homepi is back online");
     setCleanup(s, "pi2", { at: "2026-10-01T04:00:00Z", summary: "0 stuck", checks: [] });
     expect(applyFindings(s, { boxes: { pi2: "gone" }, apps: {} })).toBeUndefined();
     expect(Object.keys(s.boxes)).toEqual(["homepi"]);

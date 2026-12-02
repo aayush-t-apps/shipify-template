@@ -83,10 +83,15 @@ export const MOST_SENT_BYTES = 50 * 1024 * 1024;
 const MOST_SENT = 10;
 const MOST_FETCHED_BYTES = 100 * 1024 * 1024;
 
-export async function tellDoor(task: number, comment: number, files: string[]): Promise<void> {
+/** Whether the door took it; undefined when this machine has no door to tell (off a box). */
+export async function tellDoor(
+  task: number,
+  comment: number,
+  files: string[],
+): Promise<boolean | undefined> {
   const log = logger({ task, step: "apply" }, (l) => process.stderr.write(`${l}\n`));
   const d = await door();
-  if (!d) return;
+  if (!d) return undefined;
   const form = new FormData();
   form.set("task", String(task));
   form.set("comment", String(comment));
@@ -115,6 +120,7 @@ export async function tellDoor(task: number, comment: number, files: string[]): 
   const said = (await r.json().catch(() => ({}))) as Record<string, unknown>;
   if (r.ok) log.info("door.out.sent", { comment, ...said });
   else log.warn("door.out.failed", { comment, status: r.status, ...said });
+  return r.ok;
 }
 
 /**

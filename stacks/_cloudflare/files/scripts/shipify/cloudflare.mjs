@@ -9,6 +9,8 @@
 // deploy makes it when missing and sets its lifecycle rules from r2-lifecycle.json. Nothing is left to wrangler's guessing.
 // Durable Objects are code in this Worker (ADR 0068): their classes are in wrangler.jsonc's
 // `exports`, which `wrangler deploy` applies. They only add, and Cloudflare makes no previews for them.
+// Notifications (ADR 0082) are a service binding to Shipify's notify Worker, by its way in for
+// pages and as this Worker itself, checked before each deploy and preview; previews keep working.
 // One address (ADR 0024): the app lives where shipify.json's urls say. A URL on your own domain
 // means that name is attached (through Cloudflare's API, after a check that nothing else answers
 // there, so a deploy never replaces one) and workers.dev stays off; a workers.dev URL means no
@@ -440,6 +442,38 @@ function checkObjects() {
   }
 }
 
+/** Shipify's notify Worker (ADR 0082), which the `notify` option binds to. */
+const NOTIFY = "shipify-notify";
+const notifyBindings = (c) => (c?.services ?? []).filter((s) => s?.service === NOTIFY);
+
+/**
+ * A page alerts only its own phone (ADR 0082 §3), checked before any change: a binding to notify
+ * names its way in for pages, `Page`, and this Worker's own name as its app, and nothing else. So
+ * neither a PR nor the app's own code can reach another app's alerts or the edge's way in.
+ */
+function checkNotify() {
+  for (const [where, c, own] of [
+    ["wrangler.jsonc", config, workers.production],
+    ["env.staging", config.env?.staging, workers.staging],
+  ])
+    for (const s of notifyBindings(c)) {
+      const props = s.props ?? {};
+      if (s.entrypoint !== "Page" || Object.keys(props).join() !== "app" || props.app !== own)
+        fail(
+          `${where}: the binding ${s.binding} to ${NOTIFY} must name "entrypoint": "Page" and "props": { "app": "${own}" }, this Worker's own name, so a page alerts only its own phone (ADR 0082). Nothing was changed.`,
+        );
+    }
+}
+
+/** notify is on this account, before a Worker that binds to it goes up (its upload would fail). */
+async function notifyThere(onStaging) {
+  if (!notifyBindings(onStaging ? config.env?.staging : config).length) return;
+  if ((await api(`/workers/scripts/${NOTIFY}/subdomain`)).status !== 200)
+    fail(
+      `notify isn't deployed on this Cloudflare account: Shipify's CI deploys it with the edge (on your PC: pnpm ship door setup --yes). Nothing was changed.`,
+    );
+}
+
 /** D1 migrations, applied to the Worker's databases (each runs once; wrangler keeps the list). */
 function migrate(onStaging, configFile) {
   for (const b of storageOf(onStaging).d1)
@@ -462,6 +496,8 @@ async function deploy() {
   const toStaging = env.SHIPIFY_ENV === "staging";
   if (toStaging && !staging) fail("SHIPIFY_ENV is staging, but this app has no staging Worker.");
   checkObjects();
+  checkNotify();
+  await notifyThere(toStaging);
   const sha = need("SHIPIFY_SHA", env.SHIPIFY_SHA);
   const version = need("SHIPIFY_VERSION", env.SHIPIFY_VERSION);
   // The Shipify page and `rollback` read these messages: "release v1.2.0 <sha>".
@@ -559,6 +595,9 @@ async function preview() {
     console.log(`No preview: ${worker} isn't deployed yet. Merging deploys it.`);
     return;
   }
+  // A preview calls notify too, as its Worker itself.
+  checkNotify();
+  await notifyThere(staging);
   // Staging's own storage; a PR's new migrations wait for its merge (staging's data is shared).
   await ensureBuckets(staging, { setRules: false });
   const configFile = await deployConfig(staging);

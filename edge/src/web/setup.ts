@@ -24,14 +24,14 @@ import {
 import executors from "../../../executors.json" with { type: "json" };
 import pkg from "../../../package.json" with { type: "json" };
 import tools from "../../../tools.json" with { type: "json" };
+import { backupAsked } from "../alerts.ts";
 import { CHANNELS } from "../channels/index.ts";
-import type { Deps, Env, Kept } from "../env.ts";
-import { bucketOf, build, devicesOf, kvOf, missing } from "../env.ts";
+import type { DeviceSeen, Deps, Env } from "../env.ts";
+import { bucketOf, build, missing, notifyOf } from "../env.ts";
 import { cached } from "../cache.ts";
 import { github } from "../github.ts";
 import { guestsOf } from "../guests.ts";
 import { listed } from "../store.ts";
-import { publicKey, serviceOf } from "../push.ts";
 import { runners, type Settings, statusTask, toBoxes } from "../settings.ts";
 import { MOST_BYTES, MOST_FILES } from "./files.ts";
 import { REPEAT_KINDS, REPEAT_WHEN, repeatModels } from "./forms.ts";
@@ -94,24 +94,31 @@ function gateways(s: Settings) {
 /** The most repos a new chat's "Change a repo" offers: past that, you type its name. */
 const MOST_STARTERS = 40;
 
-/** The key a page subscribes with for notifications (ADR 0050), when the edge has one. */
-export const pushKey = (env: Env) => (env.WEB_PUSH_KEY ? publicKey(env.WEB_PUSH_KEY) : undefined);
+/**
+ * The key a page subscribes with for notifications (ADR 0050), from notify (ADR 0082), which makes
+ * it once and keeps it: read once an hour. None without notify, or when it doesn't answer.
+ */
+export const pushKey = (env: Env, deps: Deps): Promise<string | undefined> => {
+  const notify = notifyOf(env);
+  if (!notify) return Promise.resolve(undefined);
+  return cached(
+    "web:notify:key",
+    3_600_000,
+    async () => {
+      const r = await notify.key();
+      if (!r.ok) throw new Error(r.why);
+      return r.key;
+    },
+    deps.now(),
+  ).catch(() => undefined);
+};
 
-/** Devices kept, for people: a short id from the address (never the address), service, since. */
-export const devicesSeen = (list: Kept[]): Promise<Devices["devices"]> =>
-  Promise.all(
-    list.map(async (d) => ({
-      id: await deviceId(d.endpoint),
-      service: serviceOf(d.endpoint) ?? "",
-      since: new Date(d.at).toISOString(),
-    })),
-  );
-
-/** A device's short id: its address's SHA-256, its first 8 hex characters (the page makes it too). */
-export async function deviceId(endpoint: string) {
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
-  return [...new Uint8Array(hash).slice(0, 4)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
+/**
+ * Devices kept, as notify lists them, for people: a short id (its address's SHA-256, 8 hex, never
+ * the address; the page makes it too), its push service, and since when.
+ */
+export const devicesSeen = (list: DeviceSeen[]): Devices["devices"] =>
+  list.map((d) => ({ id: d.id, service: d.service, since: new Date(d.since).toISOString() }));
 
 /**
  * The status task, with its ETags, kept a minute: the menu, Setup and Repeats read it, and its
@@ -142,7 +149,7 @@ export async function menu(
     : await statusOf(env, deps)
         .then((s) => s?.record)
         .catch(() => undefined);
-  const key = pushKey(env);
+  const key = await pushKey(env, deps);
   const commands = [
     ...CHATS.map((c): [string, string] => [c.chat, c.says]),
     ...INSTANT.map(([c, says]): [string, string] => [c, says]),
@@ -190,7 +197,7 @@ const list = (v: unknown) =>
 
 export async function setup(env: Env, deps: Deps, s: Settings, chat: string): Promise<Setup> {
   const gh = github(env, deps);
-  const kv = kvOf(env);
+  const notify = notifyOf(env);
   const [raw, record, runs, devices, guests, personality] = await Promise.all([
     runners(gh, deps.now(), 30_000, reader(env, deps)).catch(() => []),
     statusOf(env, deps)
@@ -201,10 +208,11 @@ export async function setup(env: Env, deps: Deps, s: Settings, chat: string): Pr
       deps,
       `repos/${gh.repo}/actions/workflows/task.yml/runs?per_page=20`,
     ).catch(() => ({ workflow_runs: [] })),
-    // The devices the chat notifies (ADR 0050): one read, only with the key.
-    kv && pushKey(env)
-      ? devicesOf(kv, "web", chat)
-          .then(devicesSeen)
+    // The devices the chat notifies (ADR 0050), as notify lists them (ADR 0082): one call.
+    notify
+      ? notify
+          .list(chat)
+          .then((r) => (r.ok ? devicesSeen(r.devices) : []))
           .catch(() => [])
       : undefined,
     guestsSeen(env, deps, s).catch(() => undefined),
@@ -230,6 +238,14 @@ export async function setup(env: Env, deps: Deps, s: Settings, chat: string): Pr
     }),
   );
   const repo = `https://github.com/${gh.repo}`;
+  // Where tasks go while no box is online (ADR 0083): GitHub's machines, or the switch on its way.
+  const all = toBoxes(raw);
+  const away = all.length > 0 && !all.some((b) => b.online);
+  const backup = s.backup
+    ? ("on" as const)
+    : away && (await backupAsked(gh, deps.now()))
+      ? ("asked" as const)
+      : undefined;
   return {
     v: 1,
     door: {
@@ -238,7 +254,7 @@ export async function setup(env: Env, deps: Deps, s: Settings, chat: string): Pr
       commit: env.GIT_SHA ?? "dev",
       repo: gh.repo,
     },
-    boxes: toBoxes(raw).map((b) => {
+    boxes: all.map((b) => {
       const seen = record?.boxes[b.name];
       const console = s.consoles[b.name];
       return {
@@ -249,6 +265,7 @@ export async function setup(env: Env, deps: Deps, s: Settings, chat: string): Pr
         ...(console ? { console } : {}),
       };
     }),
+    ...(backup ? { backup } : {}),
     // The watch's own view, from the record already read: when it last looked, what's due, what
     // happened lately (the status page has the rest).
     watch: {

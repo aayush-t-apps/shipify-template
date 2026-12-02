@@ -298,10 +298,9 @@ export async function sweep(
 }
 
 /**
- * The steps on this box's clean-up, once a week in all: taken when the record says they're a week
- * old, and the time written at once, in the same read and write, so a second box's clean-up that
- * reads it next skips them. The steps get the last one's start, as it was. Undefined when it's
- * another box's week.
+ * The weekly steps, once a week in all: taken when the record says they're a week old, and the
+ * time written at once, in the same read and write, so a second run that reads it next skips them.
+ * The steps get the last one's start, as it was. Undefined when they're not due.
  */
 export async function sweepOnce<T>(
   at: Date,
@@ -321,6 +320,26 @@ export async function sweepOnce<T>(
     return undefined;
   });
   return mine ? steps(last) : undefined;
+}
+
+/**
+ * The weekly steps as the due run takes them (task #876): wherever it runs, a box or GitHub's
+ * machine while none is online (ADR 0083), so the web chat's files and the 30-day close never wait
+ * for a box. Once a week in all (`sweepOnce`), from the due run's start. A step that throws, or a
+ * record that can't be read, is said as failed, never thrown: the due run carries on.
+ */
+export async function weeklySteps(
+  at: Date,
+  record: Parameters<typeof sweepOnce>[1],
+  steps: (last?: string) => Promise<Swept & { said: string }> = (last) =>
+    sweep(at, undefined, last),
+): Promise<(Swept & { said: string }) | undefined> {
+  try {
+    return await sweepOnce(at, record, steps);
+  } catch (e) {
+    const failed = `the weekly steps stopped: ${(e as Error).message.slice(0, 160)}`;
+    return { said: failed, deleted: 0, bytes: 0, unclaimed: 0, failed };
+  }
 }
 
 /** A clean start's close says so on its status line (ADR 0070). */

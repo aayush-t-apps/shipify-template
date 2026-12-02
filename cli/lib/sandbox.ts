@@ -1,7 +1,8 @@
 // The agent's sandbox (ADR 0031, box setup 5, docs/box-setup.md): on a box, each slot's agent runs
 // as a Linux user of its own, `shipify-agent-<k>`, which can't read the runner's folders, its
 // environment or another slot's runs. The runner (the user "shipify") starts it through one sudo
-// rule (/etc/sudoers.d/shipify-agents), as that user and no one else.
+// rule (/etc/sudoers.d/shipify-agents), as that user and no one else. On GitHub's machine (ADR 0083,
+// 0084), the job's user starts it through the view (VIEW), where the disk is read-only to it.
 //
 // Each run gets a fresh folder of the agent's own, /srv/shipify-agent-<k>/run-<id>/:
 //   home/    HOME          config/  the agent's settings and sessions (its adapter's env)     tmp/  TMPDIR
@@ -60,6 +61,12 @@ export const CONTAINERS_CONF = "/etc/containers/shipify-agents.conf";
  * agent starts on the box until a setup passes the check and takes it away.
  */
 export const SANDBOX_OPEN = "/etc/shipify/sandbox-open";
+/**
+ * The view (ADR 0084), on GitHub's machine alone: box setup's sandbox layer writes it, root's, and
+ * `view <user> <command…>` runs the command as that user with the disk read-only, but for the user's
+ * home, /tmp and /var/tmp. Every start as an agent or the look server goes through it there (sudoAs).
+ */
+export const VIEW = "/etc/shipify/view";
 /** A run's folder older than this is left over: longer than any job (task.yml's limit, tested). */
 export const STALE_RUN_MS = 8 * 60 * 60_000;
 /** The biggest file readOut takes back. */
@@ -128,22 +135,55 @@ export function sandboxSlots(root = AGENT_ROOT): number[] {
 }
 
 /**
- * Where this run's agent runs: `{ slot }` on a box with setup 5, undefined elsewhere (this PC, and
- * tests), where the core may run its agent as the current user. A job on a box without a sandbox
- * for its slot never falls back to that: it stops here, saying how to set the box up.
+ * A job on GitHub's own machine (ADR 0083): a backup run while no box is online (or CI), one slot,
+ * whose sandbox the job's own step sets up (box/setup.sh's sandbox layer, box setup 24).
+ */
+export const onGitHubMachine = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  env.GITHUB_ACTIONS === "true" && env.RUNNER_ENVIRONMENT === "github-hosted" && !env.SHIPIFY_BOX;
+
+/**
+ * sudo's first arguments for a command as one of the sandbox's users (an agent's, the look
+ * server's): `-n -u <user> --` on a box; on GitHub's machine, `-n /etc/shipify/view <user>`, so the
+ * command sees the disk read-only (ADR 0084). Every start as them goes through here, the kill too:
+ * a process of theirs outside a view could reach the writable disk through another's
+ * /proc/<pid>/root.
+ */
+export const sudoAs = (user: string, env: NodeJS.ProcessEnv = process.env): string[] =>
+  onGitHubMachine(env) ? ["-n", VIEW, user] : ["-n", "-u", user, "--"];
+
+/**
+ * Where this run's agent runs: `{ slot }` on a box with setup 5, slot 1 on GitHub's machine once
+ * its sandbox layer's check passed and its view is there (ADR 0083, 0084), undefined outside a job
+ * (this PC, and tests), where the core may run its agent as the current user. In a job, an agent
+ * never runs outside a sandbox (fail closed): a box without one for its slot, or GitHub's machine
+ * whose layer didn't pass, stops here, saying why. `open`: the mark a sandbox check that didn't pass
+ * leaves (SANDBOX_OPEN); `view`: the view (VIEW).
  */
 export function onBox(
   env: NodeJS.ProcessEnv = process.env,
   root = AGENT_ROOT,
+  open = SANDBOX_OPEN,
+  view = VIEW,
 ): { slot: number } | undefined {
-  const inJob = env.GITHUB_ACTIONS === "true";
+  if (env.GITHUB_ACTIONS !== "true") return undefined;
   const box = env.SHIPIFY_BOX;
-  const selfHosted = env.RUNNER_ENVIRONMENT === "self-hosted" || Boolean(box);
-  if (!inJob || !selfHosted) return undefined;
-  const slot = slotOf(env.RUNNER_NAME, box);
-  if (slot > 0 && existsSync(slotRoot(slot, root))) return { slot };
+  if (env.RUNNER_ENVIRONMENT === "self-hosted" || box) {
+    const slot = slotOf(env.RUNNER_NAME, box);
+    if (slot > 0 && existsSync(slotRoot(slot, root))) return { slot };
+    throw new ShipError(
+      `This box has no sandbox for its runner "${env.RUNNER_NAME ?? "?"}" (box setup 5), so no agent runs here. When no task runs: on the box, its here.sh command again; or from a PC, the pnpm ship box add command it was set up with, --manage too if it had it (it asks for sudo once).`,
+      "blocked",
+    );
+  }
+  if (onGitHubMachine(env)) {
+    if (existsSync(slotRoot(1, root)) && !existsSync(open) && existsSync(view)) return { slot: 1 };
+    throw new ShipError(
+      "This run is on GitHub's machine, and its sandbox layer didn't pass its check, or left no read-only view of the disk for the agent (the job's step before this one says why), so no agent runs here, and never as the job's own user. The next run gets a new machine.",
+      "blocked",
+    );
+  }
   throw new ShipError(
-    `This box has no sandbox for its runner "${env.RUNNER_NAME ?? "?"}" (box setup 5), so no agent runs here. When no task runs: on the box, its here.sh command again; or from a PC, the pnpm ship box add command it was set up with, --manage too if it had it (it asks for sudo once).`,
+    `In a job, an agent runs only in a sandbox: on a box, or on GitHub's machine with its sandbox layer, and this runner is neither (its environment: ${env.RUNNER_ENVIRONMENT || "unknown"}), so no agent runs here.`,
     "blocked",
   );
 }
@@ -320,10 +360,7 @@ export function sudoArgs(
   const names = Object.keys(secrets);
   return {
     args: [
-      "-n",
-      "-u",
-      user,
-      "--",
+      ...sudoAs(user),
       "/usr/bin/env",
       "-i",
       ...Object.entries(all).map(([k, v]) => `${k}=${v}`),
@@ -359,7 +396,7 @@ export interface AgentOpts {
   onLine?: (line: string) => void;
 }
 
-/** One command as slot k's agent (`sudo -n -u shipify-agent-<k> --`), from an empty environment. */
+/** One command as slot k's agent (`sudo` with sudoAs), from an empty environment. */
 export async function asAgent(
   slot: number,
   argv: string[],
@@ -422,15 +459,12 @@ export function asAgentNow(
 export const LOOK_USER = "shipify-look";
 
 /**
- * How the runner starts a command as the look server's user: `sudo -n -u shipify-look`, from an
- * empty environment, as an agent's command starts. What it needs comes on its stdin, never a
- * command line. Spawned with SPAWN_ENV, from `/`.
+ * How the runner starts a command as the look server's user: `sudo` with sudoAs, from an empty
+ * environment, as an agent's command starts. What it needs comes on its stdin, never a command
+ * line. Spawned with SPAWN_ENV, from `/`.
  */
 export const lookArgs = (argv: string[]): string[] => [
-  "-n",
-  "-u",
-  LOOK_USER,
-  "--",
+  ...sudoAs(LOOK_USER),
   "/usr/bin/env",
   "-i",
   `PATH=${AGENT_PATH}`,
@@ -452,7 +486,7 @@ export const lookUserThere = (): boolean =>
 /** A look server that didn't end with its stdin, stopped by its own process ID, as its user. */
 export function stopLook(pid: number, io: SandboxIo = REAL_IO): void {
   if (!Number.isInteger(pid) || pid < 2) return;
-  io.run("sudo", ["-n", "-u", LOOK_USER, "--", "kill", "-KILL", String(pid)], {
+  io.run("sudo", [...sudoAs(LOOK_USER), "kill", "-KILL", String(pid)], {
     cwd: "/",
     env: SPAWN_ENV,
     timeoutMs: 30_000,
@@ -488,7 +522,7 @@ export function killAll(slot: number, io: SandboxIo = REAL_IO): { ok: boolean; e
   const user = agentUser(slot);
   let kill = "";
   for (let tries = 0; tries < 5; tries++) {
-    const k = io.run("sudo", ["-n", "-u", user, "--", "kill", "-KILL", "--", "-1"], {
+    const k = io.run("sudo", [...sudoAs(user), "kill", "-KILL", "--", "-1"], {
       cwd: "/",
       env: SPAWN_ENV,
       timeoutMs: 30_000,

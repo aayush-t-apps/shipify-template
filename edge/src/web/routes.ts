@@ -45,28 +45,25 @@ import {
   poolMatching,
 } from "../../../cli/contracts/index.ts";
 import { accessTokenOk } from "../access.ts";
+import { askBackup, backupAsked } from "../alerts.ts";
 import { cached, forget, forgetAll, stale } from "../cache.ts";
 import { inboxOf, moveToProject } from "../capture.ts";
 import { channelOf } from "../channels/index.ts";
-import { writtenTo } from "../chat.ts";
+import { BACKUP_ASKED, NO_BOX, ON_BACKUP, writtenTo } from "../chat.ts";
 import { doorIn, listOf } from "../door-in.ts";
-import type { Bucket, Deps, Env, Kept } from "../env.ts";
+import type { Bucket, Deps, Env } from "../env.ts";
 import {
   bucketOf,
-  devicesOf,
   FILE_REF,
   GITHUB_NEEDS,
-  keepDevices,
-  kvOf,
   logOf,
-  MOST_DEVICES,
   missing,
+  notifyOf,
   OWN_PROOF_HEADER,
   ownProof,
 } from "../env.ts";
 import { DoorKeyRefused, GitHubError, github } from "../github.ts";
 import { addGuest, type Guest, guestAt, removeGuest } from "../guests.ts";
-import { deviceOf } from "../push.ts";
 import { type Settings, settings } from "../settings.ts";
 import { copyFor, head, listed, newRef, put, remove, stamp } from "../store.ts";
 import { docOf } from "./docs.ts";
@@ -75,7 +72,7 @@ import { saveDoc } from "./edit.ts";
 import { type FileMeta, GONE, MOST_BYTES, PICTURE, safeName, safeType, serve } from "./files.ts";
 import { type RepeatAnswers, repeatProblems, repeatWords } from "./forms.ts";
 import { chatParents, fileSrc, list, notebook, repeats, search, thread } from "./reads.ts";
-import { ADD, devicesSeen, guestLink, menu, pushKey, setup } from "./setup.ts";
+import { ADD, devicesSeen, guestLink, menu, setup } from "./setup.ts";
 import * as shapes from "./shapes.ts";
 
 export const BASE = "/admin/chat";
@@ -389,16 +386,12 @@ async function get(
     const closed = url.searchParams.get("closed") === "1";
     if (!/^[1-9]\d{0,3}$/.test(page))
       return problem(400, "That page doesn't read.", "Reload the page.");
-    return tagged(
-      req,
-      shapes.List.parse(
-        await polled(
-          `web:list:${repo}:${guest ?? ""}:${page}:${closed}`,
-          () => list(env, deps, Number(page), closed, guest),
-          deps,
-        ),
-      ),
+    const l = await polled(
+      `web:list:${repo}:${guest ?? ""}:${page}:${closed}`,
+      () => list(env, deps, Number(page), closed, guest),
+      deps,
     );
+    return tagged(req, shapes.List.parse(guest ? l : await switching(env, deps, l)));
   }
   if (route === "sent" && arg) return sent(env, deps, s, arg, url.searchParams.get("type") ?? "");
   if (route === "task" && arg && /^\d{1,9}$/.test(arg)) {
@@ -839,7 +832,35 @@ async function into(
   // Your words are in their thread's next read too: the page's read after Send shows them, so it
   // keeps its pace for a run that starts (a read kept from before them made it wait 30 s).
   if (n) forgetAll(`web:task:${env.GITHUB_REPO ?? ""}:${n}:`);
-  return answer(shapes.Sent.parse({ v: 1, text, ...(n ? { task: n } : {}) }));
+  // Where your words run while no box is online (ADR 0083), which the page shows in the thread. Not
+  // to a guest, who hears nothing of your boxes (ADR 0071).
+  const note = n && !who.guest ? WHERE.find((w) => text.includes(w)) : undefined;
+  return answer(
+    shapes.Sent.parse({ v: 1, text, ...(n ? { task: n } : {}), ...(note ? { note } : {}) }),
+  );
+}
+
+/** The door's lines after its "Got it" while no box is online (ADR 0083). */
+const WHERE = [BACKUP_ASKED, ON_BACKUP, NO_BOX];
+
+/**
+ * Your list, with no box online and a task's run waiting for one (ADR 0083): the switch to GitHub's
+ * machines is asked for now, as the door asks when your words come in (askBackup: once in 10
+ * minutes, never after GitHub refused it), so a run that came in before GitHub saw the box go
+ * doesn't wait for the watch's next look while you watch the chat. With no run waiting, only what
+ * was asked already. Said as `backup: "asked"`, so the page shows the run switching.
+ */
+async function switching(env: Env, deps: Deps, l: shapes.List): Promise<shapes.List> {
+  if (l.backup || !l.boxes.length || l.boxes.some((b) => b.online)) return l;
+  const gh = github(env, deps);
+  const asked = l.running.some((r) => r.queued)
+    ? await askBackup(gh, deps.now()).catch((e) => {
+        const why = String((e as Error)?.message ?? e).slice(0, 200);
+        logOf(deps, "web").warn("door.in.backup", { why });
+        return false;
+      })
+    : await backupAsked(gh, deps.now());
+  return asked ? { ...l, backup: "asked" } : l;
 }
 
 async function send(req: Request, env: Env, deps: Deps, who: Who) {
@@ -858,44 +879,31 @@ async function send(req: Request, env: Env, deps: Deps, who: Who) {
 }
 
 /**
- * Notifications on this device, or off (ADR 0050): the browser's subscription kept (a sixth device
- * replaces the oldest), or one dropped by its address. Back come the devices kept. Only a device
- * on a known push service is kept, so nobody can point the edge at another address; one already
- * kept as it is costs no write.
+ * Notifications on this device, or off (ADR 0050, ADR 0082): notify keeps the browser's
+ * subscription for this chat, the one the sign-in says (a sixth device replaces the oldest), or
+ * drops one by its address. Back come the devices kept. notify keeps only a device on a known push
+ * service, so nobody can point it at another address.
  */
 async function notifications(req: Request, env: Env, deps: Deps, chat: string) {
-  const kv = kvOf(env);
-  if (!pushKey(env)) return problem(409, "Notifications aren't set up.", `Run ${ADD} on your PC.`);
-  if (!kv) return problem(409, "The chat's store isn't set up.", `Run ${ADD} on your PC.`);
+  const notify = notifyOf(env);
+  if (!notify)
+    return problem(409, "Notifications aren't set up.", "They come with the edge's next deploy.");
   const b = shapes.PushBody.safeParse(await req.json().catch(() => null));
   if (!b.success) return problem(400, "That doesn't read.", "Reload the page and try again.");
-  const had = await devicesOf(kv, "web", chat);
-  // The list as it's to be kept, or undefined when nothing changes.
-  let list: Kept[] | undefined;
   const { data } = b;
-  if ("on" in data) {
-    const d = deviceOf(data.on);
-    if (!d)
-      return problem(
-        400,
-        "This browser's push service isn't one Shipify sends to.",
-        "Use Chrome, Safari, Firefox or Edge.",
-      );
-    const same = had.find((x) => x.endpoint === d.endpoint);
-    if (same?.p256dh !== d.p256dh || same.auth !== d.auth)
-      list = [...had.filter((x) => x !== same), { ...d, at: deps.now() }].slice(-MOST_DEVICES);
-  } else if (had.some((x) => x.endpoint === data.off))
-    list = had.filter((x) => x.endpoint !== data.off);
-  if (list) {
-    try {
-      await keepDevices(kv, "web", chat, list);
-    } catch {
-      return problem(429, "The store took another change just now.", "Try again in a moment.");
-    }
-    const what = "on" in data ? "notifications on" : "notifications off";
-    logOf(deps, "web").info("page.served", { what, devices: list.length });
-  }
-  return answer(shapes.Devices.parse({ v: 1, devices: await devicesSeen(list ?? had) }));
+  const r = await ("on" in data ? notify.save(chat, data.on) : notify.off(chat, data.off)).catch(
+    () => undefined,
+  );
+  if (!r) return problem(503, "Notifications didn't answer.", "Try again in a moment.");
+  if (!r.ok)
+    return problem(
+      400,
+      "This browser's push service isn't one Shipify sends to.",
+      "Use Chrome, Safari, Firefox or Edge.",
+    );
+  const what = "on" in data ? "notifications on" : "notifications off";
+  logOf(deps, "web").info("page.served", { what, devices: r.devices.length });
+  return answer(shapes.Devices.parse({ v: 1, devices: devicesSeen(r.devices) }));
 }
 
 /**

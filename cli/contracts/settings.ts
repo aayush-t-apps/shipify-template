@@ -195,4 +195,14 @@ export const CORE_SETTINGS: readonly Setting[] = [
     readBy: "`ship box list`, the web chat's Status & setup",
     optional: true,
   },
+  {
+    name: "SHIPIFY_BACKUP",
+    lives: ["variable"],
+    what: "`github` while no box is online: GitHub's machines take the runs (ADR 0083)",
+    setBy:
+      "the status task's `github` job, from the runners ([watch.md](watch.md)); never by hand (it puts a hand edit right)",
+    readBy:
+      "`task.yml`'s run job and `watch.yml`'s due run (`runs-on`), the watch, the status page and `/ping`",
+    optional: true,
+  },
 ];

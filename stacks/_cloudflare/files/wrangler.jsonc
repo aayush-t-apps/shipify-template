@@ -39,6 +39,18 @@
   "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }] },
   "exports": { "Counter": { "type": "durable-object", "storage": "sqlite" } },
   // #endif
+  // #if OPTION_NOTIFY
+  // Notifications (AGENTS.md, "Notifications"): Shipify's notify Worker, by its way in for pages,
+  // as this Worker itself. Only `Page` and this Worker's own name: a deploy refuses anything else.
+  "services": [
+    {
+      "binding": "NOTIFY",
+      "service": "shipify-notify",
+      "entrypoint": "Page",
+      "props": { "app": "{{SERVICE_NAME}}" }
+    }
+  ],
+  // #endif
   // #if STAGING
   "vars": { "APP_ID": "{{APP_ID}}", "APP_ENV": "production", "GIT_SHA": "dev" },
   "env": {
@@ -58,6 +70,16 @@
       // #endif
       // #if OPTION_DO_STAGING
       "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }] },
+      // #endif
+      // #if OPTION_NOTIFY_STAGING
+      "services": [
+        {
+          "binding": "NOTIFY",
+          "service": "shipify-notify",
+          "entrypoint": "Page",
+          "props": { "app": "{{SERVICE_NAME_STAGING}}" }
+        }
+      ],
       // #endif
       // #if STAGING
       "vars": { "APP_ID": "{{APP_ID}}", "APP_ENV": "staging", "GIT_SHA": "dev" }

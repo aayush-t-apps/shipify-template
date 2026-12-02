@@ -11,6 +11,7 @@ import { FORMS_DIR } from "../../lib/forms.ts";
 import { githubQueue, githubRecord, platformRepo } from "../../lib/github.ts";
 import { ShipError } from "../../lib/output.ts";
 import type { Queue, RecordIssue, TaskRecord } from "../../lib/plugins/record.ts";
+import { onGitHubMachine } from "../../lib/sandbox.ts";
 
 export type Issue = RecordIssue;
 
@@ -27,14 +28,20 @@ export const boxCache = (): string | undefined =>
   process.env.SHIPIFY_BOX
     ? join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "shipify")
     : undefined;
+/** Where a backup run is (ADR 0083), in its run details. */
+export const BACKUP_MACHINE = "GitHub's machine (backup)";
+
 /**
  * Where this run is, for replies and run details: the box, and its slot when it has several
- * (ADR 0020: "mybox (slot 2)"); this machine's name outside a job.
+ * (ADR 0020: "mybox (slot 2)"); GitHub's machine for a backup run (ADR 0083); this machine's name
+ * outside a job.
  */
 export function whereThisRuns(
   slot = process.env.RUNNER_NAME,
   box = process.env.SHIPIFY_BOX,
+  hosted = onGitHubMachine(),
 ): string {
+  if (hosted) return BACKUP_MACHINE;
   if (slot && box && slot.startsWith(`${box}-`))
     return `${box} (slot ${slot.slice(box.length + 1)})`;
   return slot || box || hostname();

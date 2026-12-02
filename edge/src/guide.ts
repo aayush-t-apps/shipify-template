@@ -204,17 +204,28 @@ export async function tasksAnswer(
 
 // ---------------------------------------------------------------- the pinned status
 
+/** The status's line while GitHub's machines take the tasks (SHIPIFY_BACKUP, ADR 0083). */
+export const BACKUP_ON_LINE = "Backup on: GitHub's machines take tasks until a box is back.";
+
+/** A status (/ping, the pinned one) with the backup's line under its first, while it's on. */
+export const withBackup = (text: string, on: boolean) => {
+  if (!on) return text;
+  const [first, ...rest] = text.split("\n");
+  return [first, BACKUP_ON_LINE, ...rest].join("\n");
+};
+
 /**
  * The status a chat keeps pinned (`/ping pin`), from reads the door or the watch made already: each
- * box's busy slots from its runners, and the tasks working, each line's number a link.
+ * box's busy slots from its runners, and the tasks working, each line's number a link; and the
+ * backup's line while it's on (the settings read already).
  */
-export function pinOf(gh: GitHub, list: RawRunner[], open: OpenIssue[]) {
+export function pinOf(gh: GitHub, list: RawRunner[], open: OpenIssue[], backup = false) {
   const working = open
     .filter((i) => !i.pull_request && i.labels?.some((l) => l.name === WORKING_LABEL))
     .map((i) => ({ n: i.number, title: i.title }))
     .sort((a, b) => a.n - b.n);
   const shown: Shown = { tasksAt: `https://github.com/${gh.repo}/issues/` };
-  return { text: pinText(toBoxes(list), working), shown };
+  return { text: withBackup(pinText(toBoxes(list), working), backup), shown };
 }
 
 // ---------------------------------------------------------------- the picker

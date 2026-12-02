@@ -28,6 +28,7 @@ import { adapterOf, heldTo, loginOf, modelLabel, readExecutors } from "../lib/ag
 import { ADD_ALL_BUT_CHECKOUTS } from "../lib/checkouts.ts";
 import { cloneArgs, gitConfig, githubUrl, keyFor } from "../lib/clones.ts";
 import { PLATFORM_ROOT } from "../lib/config.ts";
+import { type LapClock, logLine } from "../lib/exec.ts";
 import { copyValues } from "../lib/generate.ts";
 import { ghRun, platformRepo } from "../lib/github.ts";
 import { guestMemory, libraryGaps, librarySections, pagesFor, sameTopic } from "../lib/notebook.ts";
@@ -41,7 +42,7 @@ import {
 } from "../lib/plugins/agent.ts";
 import { repoFor } from "../lib/projects-on-github.ts";
 import type { RunDetails } from "../lib/runs.ts";
-import { onBox } from "../lib/sandbox.ts";
+import { onBox, onGitHubMachine } from "../lib/sandbox.ts";
 import { SCANNED, type Scanned, scanAhead } from "../lib/secret-scan.ts";
 import { loadTools } from "../lib/tools.ts";
 import { type Turn, takeTurn, turnsFor } from "../lib/turns.ts";
@@ -76,6 +77,14 @@ const LAYOUT_MINUTES = 5;
 const SETUP_MINUTES = 15;
 /** The session's clock (ADR 0059): the first ask and your words taken in share it. */
 const AGENT_MINUTES = 200;
+/**
+ * Its clock on GitHub's machine (ADR 0083), whose jobs GitHub stops at 6 hours (HOSTED_JOB_MINUTES):
+ * the rest of a think there (THINK_HOSTED_MINUTES) waits for no turn, and with this it still fits,
+ * with room for the job's own setup there (tests/workflows.test.ts).
+ */
+export const HOSTED_AGENT_MINUTES = 145;
+/** The agent's clock where this run is. */
+const agentClock = () => (onGitHubMachine() ? HOSTED_AGENT_MINUTES : AGENT_MINUTES);
 /** The fix round's own clock, when the box's checks fail. */
 const FIX_MINUTES = 20;
 const RULES_MINUTES = 2;
@@ -123,6 +132,10 @@ export const THINK_MINUTES =
   2 * (TURN_MINUTES + CHECKS_MINUTES) +
   3 * GIT_MINUTES +
   FINISH_MINUTES;
+/** The same on GitHub's machine (ADR 0083): the agent's shorter clock, and no wait for a turn (one
+ * slot a machine). */
+export const THINK_HOSTED_MINUTES =
+  THINK_MINUTES - AGENT_MINUTES + HOSTED_AGENT_MINUTES - 2 * TURN_MINUTES;
 /** A merge left half-done (the agent stopped mid-merge), dropped: conflict markers are never kept. */
 const DROP_HALF_MERGE =
   'if [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then git merge --abort; fi';
@@ -273,6 +286,11 @@ export interface ThinkIn {
   look?: (url: string) => Promise<string | null>;
   /** The CLI the run's look server starts from (ADR 0077): shipifyCopy's when unset. */
   lookCli?: string;
+  /**
+   * A run's start-up, timed part by part (ADR 0081): its line is written as the agent says its
+   * first line. A stay's turn has its own (ADR 0057).
+   */
+  clock?: LapClock;
 }
 
 /** The run's folder's name, which every step of its job opens again by: a stay, the renew. */
@@ -317,6 +335,9 @@ export async function think(s: Snapshot, t: Think, io: ThinkIn): Promise<ThinkOu
     const reading = t.profile === "read";
     if (!reading && !io.resume && s.state.notes?.trim())
       place.give({ "out/handoff.md": `${s.state.notes.trim()}\n` });
+    // Think's start-up, part by part (ADR 0081): its line is written as the agent starts.
+    const clock = io.clock;
+    clock?.lap("folder");
     // The run's notes name its files where the agent reads them: its in/files, not the runner's.
     const asGiven = (note: string) =>
       io.files ? note.split(io.files).join(join(place.in, "files")) : note;
@@ -407,10 +428,12 @@ export async function think(s: Snapshot, t: Think, io: ThinkIn): Promise<ThinkOu
           `The box couldn't lay out the stack's files: run \`<ship> build ${t.project} --into ${place.work}\` first.`,
         );
     }
+    clock?.lap("clone");
     // A project's own setup (its make targets); a repo that keeps its own rules is set up its own
     // way, by the agent, as its docs say.
     // A stay's turn carries on in the clone its run set up.
     if (t.profile === "work" && !t.ownRules && !io.resume) await setUp(place, env);
+    clock?.lap("setup");
 
     // The prompt, and the agent.
     const base = ex?.task ?? ex?.command;
@@ -590,6 +613,7 @@ export async function think(s: Snapshot, t: Think, io: ThinkIn): Promise<ThinkOu
     }
     // "keep this on the page" and "check the project" (ADR 0070): what the run does with the pages.
     if (!reading && !away) notes.push(...pageWordNotes(asks, inProject?.name, shut));
+    clock?.lap("reads");
     // What the run's details say besides the agent's own; a read of your words that failed while
     // it worked is one, told once, never dropped (ADR 0059).
     const checkNotes: string[] = [];
@@ -617,6 +641,7 @@ export async function think(s: Snapshot, t: Think, io: ThinkIn): Promise<ThinkOu
         );
       }
     }
+    clock?.lap("look server");
     const held = handOver(
       agentSecrets(login, {
         ...(hold.github ? { github: hold.github } : {}),
@@ -764,9 +789,12 @@ export async function think(s: Snapshot, t: Think, io: ThinkIn): Promise<ThinkOu
     const tell = (note: string) => checkNotes.includes(note) || checkNotes.push(note);
     // One ask of the agent: the prompt, what you wrote since, or what to fix, in the same session.
     // While it works, the task is read now and then for your `stop`, which stops all of it.
-    const agentMinutes = Math.min(io.minutes ?? AGENT_MINUTES, AGENT_MINUTES);
+    const agentMinutes = Math.min(io.minutes ?? agentClock(), agentClock());
+    // The start-up's last part: until the first ask's agent says its first line.
+    let starting = clock;
     const ask = async (args: string[], stdin: string, minutes = agentMinutes) => {
       await giveSettings();
+      starting?.lap("settings");
       const reader = adapter.reader(choice.model ? { model: choice.model } : undefined);
       const started = performance.now();
       const bin = binDir(args[0] ?? "");
@@ -810,6 +838,11 @@ export async function think(s: Snapshot, t: Think, io: ThinkIn): Promise<ThinkOu
           },
           signal: halt.signal,
           onLine: (line) => {
+            if (starting) {
+              starting.lap("agent's start");
+              logLine(starting.line());
+              starting = undefined;
+            }
             try {
               const shown = reader.line(line);
               if (shown !== undefined) process.stderr.write(`${shown}\n`);
@@ -817,6 +850,12 @@ export async function think(s: Snapshot, t: Think, io: ThinkIn): Promise<ThinkOu
           },
         })
         .finally(() => watch && clearInterval(watch));
+      // An agent that ended without a line: the start-up's line still says where its time went.
+      if (starting) {
+        starting.lap("the agent, with no line");
+        logLine(starting.line());
+        starting = undefined;
+      }
       await looking;
       const report = tryOr(() => reader.report(), {});
       // An agent that doesn't say its version runs the one executors.json pins.
@@ -979,8 +1018,9 @@ export async function think(s: Snapshot, t: Think, io: ThinkIn): Promise<ThinkOu
       }
     }
 
-    // A repo that keeps its own rules has no project checks (ADR 0044): its own CI checks the PR.
-    if (t.profile === "work" && !t.ownRules && !("error" in result) && result.pr) {
+    // A repo that keeps its own rules has no project checks (ADR 0044): its own CI checks the PR. A
+    // joined part opens none (ADR 0085): the full checks run once, at the join.
+    if (t.profile === "work" && !t.ownRules && !t.joined && !("error" in result) && result.pr) {
       // An agent's new version, checked live before the box's checks (ADR 0079): on Shipify's own
       // repo, whose executors.json pins each agent, when the branch moves a pin.
       let pins: CheckOut | undefined;
@@ -1223,7 +1263,7 @@ export function stopOf(
   const used = report.limits?.find((l) => l.rejected);
   if (used)
     return { why: "plan", window: used.window, ...(used.resets ? { resets: used.resets } : {}) };
-  if (outcome.timedOut) return { why: "clock", minutes: AGENT_MINUTES };
+  if (outcome.timedOut) return { why: "clock", minutes: agentClock() };
   const error = report.error ? { error: { by, said: report.error } } : {};
   if (outcome.code !== 0) return { why: "crash", code: outcome.code, ...error };
   return { why: "no-answer", ...error };

@@ -49,6 +49,7 @@ import { useTimeZone } from "./contracts/zone.ts";
 import { copyTimeZone } from "./lib/config.ts";
 import { BUMPS, type Bump } from "./lib/docs.ts";
 import { EXIT_CODES, type Result, render, ShipError } from "./lib/output.ts";
+import { onGitHubMachine } from "./lib/sandbox.ts";
 
 const HELP = `ship: plan, build, ship and maintain Shipify projects (apps and packages)
 
@@ -467,6 +468,9 @@ const json = argv.includes("--json");
 // its default agent (SHIPIFY_AGENT, a run's SHIPIFY_EXECUTOR), first in what the chats are told.
 useTimeZone(copyTimeZone());
 useDefaultAgent(process.env.SHIPIFY_EXECUTOR);
+// On GitHub's machine (ADR 0083), what the CLI writes is the runner's alone, as a box's service
+// makes it (UMask=0077): the run's agent reads only what it's given.
+if (onGitHubMachine()) process.umask(0o077);
 main(argv)
   .catch((e: unknown): Result => {
     if (e instanceof ShipError)

@@ -62,6 +62,8 @@ export interface Run {
   display_title: string;
   created_at: string;
   updated_at?: string;
+  /** The runner its job runs on: a box's slot ("pi-1"), or GitHub's machine. */
+  runner?: string;
 }
 
 const b64url = (b: ArrayBuffer | Uint8Array) =>
@@ -434,12 +436,29 @@ export function world(k: Keys, start = Date.parse("2026-10-04T12:00:00Z")) {
       const runs = [...(w.runs[m[1] as string] ?? [])].reverse();
       return { body: { workflow_runs: runs.slice(0, Number(q.get("per_page") ?? 30)) } };
     }
+    // Every workflow's runs with a status, newest first: the runs in progress (atWork).
+    if (p === "actions/runs") {
+      const runs = Object.values(w.runs)
+        .flat()
+        .filter((r) => !q.get("status") || r.status === q.get("status"))
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+      return { body: { workflow_runs: runs.slice(0, Number(q.get("per_page") ?? 30)) } };
+    }
     m = at(/^actions\/runs\/(\d+)$/);
     if (m) {
       const run = Object.values(w.runs)
         .flat()
         .find((r) => r.id === Number(m?.[1]));
       return run ? { body: run } : { status: 404 };
+    }
+    // A run's one job, on the runner a test gives it (`runner`).
+    m = at(/^actions\/runs\/(\d+)\/jobs$/);
+    if (m) {
+      const run = Object.values(w.runs)
+        .flat()
+        .find((r) => r.id === Number(m?.[1]));
+      if (!run) return { status: 404 };
+      return { body: { jobs: [{ status: run.status, runner_name: run.runner ?? null }] } };
     }
     if (p === "issues" && method === "GET") {
       const missed = w.listsMiss > 0;
@@ -514,6 +533,11 @@ export function world(k: Keys, start = Date.parse("2026-10-04T12:00:00Z")) {
     m = at(/^issues\/comments\/(\d+)$/);
     if (m) {
       const c = w.comments.find((x) => x.id === Number(m?.[1]));
+      // As GitHub does: an edit changes its body and when it was last updated.
+      if (c && method === "PATCH") {
+        c.body = (body as { body: string }).body;
+        c.updated_at = iso();
+      }
       return c ? { body: commentJson(c) } : { status: 404 };
     }
     m = at(/^issues\/comments\/(\d+)\/reactions$/);

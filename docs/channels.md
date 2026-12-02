@@ -328,7 +328,10 @@ as **Change a repo** writes it); a task with none is **General**.
   setup**'s `setup.js` does.
 - **The list:** **Open** by default: the boxes (tap the line for Status & setup), then **For
   review** (shipify's open PRs, each with the task it's for), then what needs you, then what's
-  running (its own row says "Working · 2m", "Queued", or "Waiting for a box" with none online; a
+  running (its own row says "Working · 2m", "Queued", or, with no box online, "Switching to
+  GitHub's machine…" while Shipify asks for the backup, "Starting on GitHub's machine" once it's on
+  and "Waiting for a box" while it can't be, ADR 0083; the door's line about it shows under your
+  message for a minute; a
   run that stays after its answer says **Staying**, waiting for you, in its row and its thread,
   ADR 0057, and "Working" with a clock only while it answers: timed from that answer's start, never
   the stay's), then
@@ -359,7 +362,10 @@ as **Change a repo** writes it); a task with none is **General**.
   send words. The plan is one GitHub read when the thread opens,
   kept 60 s, so a tap shows in it within a minute; `plan.js` loads only for a split task. On a phone
   the card is full width, rows 44 px, and folded until you tap it. A part's thread says "Part of
-  #N" under its title, a link to its parent, and "Waiting" when it waits.
+  #N" under its title, a link to its parent, and "Waiting" when it waits. A joined split (ADR 0085,
+  [tasks.md](tasks.md#joined-one-result-from-many-parts)) says "The parts run at the same time,
+  then join into one PR or one answer." under the card's bar, and ends with a **Join** row: "waits
+  for every part" while one is open, then the task's own state (Working while the join runs).
 - **A thread per task:** replies shown whole, a run line with its details one tap away, the reply's
   buttons and question, files and pictures, photos you sent on Telegram too. Tap a picture to see
   it full size. Once your words are in, the header and the bottom say "Starting…" (or "Waiting for
@@ -561,8 +567,8 @@ edge's one Worker on Cloudflare's free plan, and GitHub is the record:
   the bucket holds open work and the last month's. 10 GB free (shared with Drop), then $0.015 per GB a month;
   nothing is refused for space. A file dragged into another chat is copied once for it, so one
   chat's clean-up never breaks another's message; a file you take off the box is deleted.
-- **Workers KV (`FILES`):** small settings only: your model, and the devices that get
-  notifications, one small list of 5 at most. Photos sent on Telegram aren't copied: Telegram
+- **Workers KV (`FILES`):** small settings only: your model. The devices that get notifications,
+  5 a chat at most, are notify's (ADR 0082). Photos sent on Telegram aren't copied: Telegram
   keeps them, and the edge fetches one when you look.
 - **Your browser:** the list, the menu (models, projects) and the last 30 threads you opened, so
   the page opens at once; the groups you folded and the doc pane's width. The page's service
@@ -591,7 +597,9 @@ answer in 20 s" instead.
 ### Notifications
 
 The web chat tells your phone or PC when a reply comes, with the page closed too (ADR 0050).
-Telegram is then optional: the web chat can stand alone.
+Telegram is then optional: the web chat can stand alone. The edge sends each one through notify
+(ADR 0082, `notify/`): Shipify's own Worker for notifications, `shipify-notify`, which keeps the
+key and the devices. Your apps can use it too ([the `notify` option](../stacks/_cloudflare/notify.md)).
 
 - **Turn them on:** `pnpm ship add webchat --yes` once (its **Turn on notifications** step), then on
   each device, in the chat: **Setup → Notifications on this device**, and allow it. Setup lists the
@@ -610,15 +618,16 @@ Telegram is then optional: the web chat can stand alone.
   within a day. When you open the thread, its notification leaves the tray.
 - **An open chat** reads at once when one comes, instead of at its next turn.
 - **Safe:** each is encrypted end to end (Google, Apple, Mozilla and Microsoft carry it but can't
-  read it), signed with the edge's own key (`WEB_PUSH_KEY`, made on your PC), and sent only to a
-  device on one of their push services. A device that's gone is dropped by itself; one turned on
-  meanwhile stays. Its icon and badge come from `/note/`, outside the sign-in, so a phone shows
-  them after the chat's sign-in has ended too.
+  read it), signed with Shipify's key in notify (made there the first time it's needed, and kept
+  only there), and sent only to a device on one of their push services. The edge names the chat
+  from your sign-in, never from a request. A device that's gone is dropped by itself; one turned on
+  meanwhile stays; one that took nothing for 90 days goes too. Its icon and badge come from
+  `/note/`, outside the sign-in, so a phone shows them after the chat's sign-in has ended too.
 - **One that didn't come:** the edge's log has one line per reply (`door.out.sent`, or
   `door.out.failed`) with each device's push service and its answer ("Google 201", "Apple 403":
-  a 403 refuses the edge's signature, and the device is kept), and anything the store refused.
+  a 403 refuses the signature, and the device is kept), or why notify didn't take it.
 - **What it costs:** nothing new. It rides on the call a run already makes to the door with each
-  reply: one read of the store, and one request a device. The page's service worker (`sw.js`) lives
+  reply: one call to notify, and one request a device. The page's service worker (`sw.js`) lives
   on your device, keeps the page's own files (never what it reads), and sleeps until a
   notification, a share or the page loading.
 - **Android's share menu:** with the chat installed from Chrome, **Shipify** is in Android's share
@@ -626,8 +635,9 @@ Telegram is then optional: the web chat can stand alone.
   95 MB each), and nothing is sent until you add words and tap **Send**. A file waits for the
   chat's menu to load; with the file store off, it says "Files aren't set up" instead. Not on an
   iPhone, or in Chrome on a PC.
-- **A new key** (`pnpm ship add webchat --new --yes`): each device turns them on again by itself
-  the next time it opens the chat.
+- **After the update to notify** (ADR 0082): notify made a new key, so each phone gets Shipify's
+  notifications again once you open the chat on it. It subscribes again by itself, and asks
+  nothing.
 
 ### Setting up the web chat
 
@@ -650,9 +660,9 @@ pnpm ship add webchat --yes  # does it, one checked step at a time
    bound: files are on. Not bound: it says so, and words still work. The deploy creates the R2
    bucket; the token needs **Workers R2 Storage: Edit**, and R2 a card on the account once
    ([setup.md](setup.md#tokens-and-secrets)).
-5. **notify:** makes the notifications' key on your PC and puts it on the Worker (`WEB_PUSH_KEY`),
-   unless it's there already (`--new` makes a new one). With no default channels yet, `web` becomes
-   yours (`SHIPIFY_SEND`), so alerts, repeats and recipes notify you here too.
+5. **notify:** nothing to make: notify keeps the notifications' key (CI deploys it with the edge).
+   With no default channels yet, `web` becomes yours (`SHIPIFY_SEND`), so alerts, repeats and
+   recipes notify you here too.
 6. **open:** prints the address and opens it. Send `/ping`. On an Android phone, open it in Chrome,
    sign in, then **⋮ → Install app** (on an iPhone, Safari's **Share → Add to Home Screen**): it
    opens from its own icon, full screen, like an app. It needs the network, as the page does, and
@@ -663,11 +673,13 @@ pnpm ship add webchat --yes  # does it, one checked step at a time
 Each step checks itself first: run it again any time.
 
 - **Check it:** `node_modules/.bin/tsx tools/web/setup.ts --check` (the status page, the sign-in
-  over the chat, the file store, the notifications' key). `pnpm ship selftest webchat` only says
-  there's no key of it to check: it runs a tool's check only when the tool has keys.
+  over the chat, the file store, and that notify answers: the edge's `/health` says `"notify":
+  "ok"`). `pnpm ship selftest webchat` only says there's no key of it to check: it runs a tool's
+  check only when the tool has keys.
 - **Undo it:** `pnpm ship remove webchat --yes`. Your `web` id leaves `SHIPIFY_PEOPLE`, so nothing
-  more comes in from the chat; `web` leaves `SHIPIFY_SEND`, and the notifications' key leaves the
-  edge. Its files go with their chats, by the weekly clean-up; **Files → Delete** removes one now.
+  more comes in from the chat, and `web` leaves `SHIPIFY_SEND`. Its devices in notify go by
+  themselves after 90 days with no notification. Its files go with their chats, by the weekly
+  clean-up; **Files → Delete** removes one now.
 - **A change to `executors.json` or `tools.json`** shows in the chat after the edge's next deploy
   ([troubleshooting.md](troubleshooting.md#the-web-chat)).
 
@@ -820,7 +832,7 @@ and "yes" nudges, writing onto tasks, dedupe, notices and alerts.
 
 To add one:
 1. **The adapter:** `edge/src/channels/<id>.ts`, importing only `channel.ts`, `../env.ts`,
-   `../push.ts` and `cli/contracts/` (`tests/architecture.test.ts` checks it).
+   `../store.ts` and `cli/contracts/` (`tests/architecture.test.ts` checks it).
 2. **One line** in `edge/src/channels/index.ts`. Its route is `POST /door/<id>`.
 3. **Its fixtures:** `tests/edge/channels/<id>.ts` (webhooks as the platform sends them, and a
    stand-in for its API), listed in `tests/edge/channels/index.ts`. The conformance suite,
@@ -835,9 +847,10 @@ To add one:
 never with its words. The door calls it beside the others and ignores its answer, so it never
 counts toward the 🚀, a refusal or the watch's notice; its `sendFiles` keeps the run's files in
 its store. The suite checks exactly that: the notification, read as the device reads it, holds
-none of the reply's words. Web Push itself is `edge/src/push.ts`, which knows the standards and
-nothing of Shipify, so a later chat read in place imports it as it imports `channel.ts`. The web
-chat's adapter (`edge/src/channels/web.ts`) is also called from inside the edge rather than by a
+none of the reply's words. The notification goes through notify (ADR 0082): `notifyOf(env)` in
+`../env.ts` gives its calls, and notify does Web Push itself (`notify/src/out/webpush.ts`, which
+knows the standards and nothing of Shipify), so a later chat read in place needs no push code of
+its own. The web chat's adapter (`edge/src/channels/web.ts`) is also called from inside the edge rather than by a
 webhook ([door.md](door.md#the-web-chat)).
 
 Notes for later chats: **Slack** expects an answer within 3 seconds, so its adapter acknowledges

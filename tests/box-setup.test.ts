@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isBoxOs, isLanRange, slotsFor } from "../cli/commands/box.ts";
+import { VIEW } from "../cli/lib/sandbox.ts";
 import { ROOT, sandbox, ship } from "./helpers.ts";
 
 describe("box/setup.sh: setup 5, checked without a box", () => {
@@ -30,9 +31,11 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     expect(i, s).toBeGreaterThan(0);
     return i;
   };
+  /** Where the base layer installs Node and pnpm (node_and_pnpm, setup 24). */
+  const NODE_CALL = "\nnode_and_pnpm\n# What setup 17 and before left";
 
-  it("is version 21, and bash reads it", () => {
-    expect(setup).toMatch(/^SETUP_VERSION=21$/m);
+  it("is version 27, and bash reads it", () => {
+    expect(setup).toMatch(/^SETUP_VERSION=27$/m);
     expect(spawnSync("bash", ["-n", file]).status).toBe(0);
   });
 
@@ -262,7 +265,10 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
   });
 
   it("makes the runner's home its own, and its tools readable by all from /opt/shipify", () => {
-    expect(code).toContain("chmod 0700 /home/shipify");
+    // The runner's user is a value (setup 24): shipify on a box, its home its own.
+    expect(code).toContain("RUNNER_USER=shipify");
+    expect(code).toContain('RUNNER_USER_HOME=$(getent passwd "$RUNNER_USER" | cut -d: -f6)');
+    expect(code).toContain('chmod 0700 "$RUNNER_USER_HOME"');
     expect(code).toContain("TOOL_DIR=/opt/shipify/tool");
     expect(code).toContain('install -d -o shipify -g shipify -m 0755 "$TOOL_DIR"');
     expect(code).toContain('echo "RUNNER_TOOL_CACHE=$TOOL_DIR"');
@@ -278,7 +284,7 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     expect(code).toContain("ACTION_CACHE=/home/shipify/action-archives");
     expect(code).toContain('install -d -o shipify -g shipify -m 0700 "$ACTION_CACHE"');
     expect(code).toContain('chmod 0700 "$ACTION_CACHE"');
-    expect(at("chmod 0700 /home/shipify")).toBeLessThan(at('chmod 0700 "$ACTION_CACHE"'));
+    expect(at('chmod 0700 "$RUNNER_USER_HOME"')).toBeLessThan(at('chmod 0700 "$ACTION_CACHE"'));
     // The variable actions/runner reads in "Set up job", beside the box's own: written once, an
     // older line of its own replaced, the runner's lines kept.
     const env = fn("slot_env");
@@ -297,9 +303,11 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     expect(code).toMatch(
       /useradd --system --user-group --no-create-home [^\n]*--home-dir "\$AGENT_ROOT\/\$u" --shell \/usr\/sbin\/nologin "\$u"/,
     );
-    expect(code).toContain('gpasswd -d "$u" shipify');
+    // The runner's group, a value (setup 24): shipify's on a box, the job's user's on GitHub's machine.
+    expect(code).toContain('RUNNER_GROUP=$(id -gn "$RUNNER_USER")');
+    expect(code).toContain('gpasswd -d "$u" "$RUNNER_GROUP"');
     // 2711 (setup 11): with 2710, Podman added the x bits as the agent, and Linux dropped the setgid.
-    expect(code).toContain('install -d -o "$u" -g shipify -m 2711 "$AGENT_ROOT/$u"');
+    expect(code).toContain('install -d -o "$u" -g "$RUNNER_GROUP" -m 2711 "$AGENT_ROOT/$u"');
     expect(code).toContain("/etc/cron.deny /etc/at.deny");
     expect(code).toContain('agent_user() { echo "shipify-agent-$1"; }');
     expect(code).toContain("AGENT_ROOT=/srv");
@@ -315,7 +323,7 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
       'useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$LOOK_USER"',
     );
     expect(code).not.toMatch(/--add-subids-for-system[^\n]*LOOK_USER/);
-    expect(code).toContain('gpasswd -d "$LOOK_USER" shipify');
+    expect(code).toContain('gpasswd -d "$LOOK_USER" "$RUNNER_GROUP"');
     expect(code).toContain('grep -qx "$LOOK_USER" "$deny"');
     // Made before the sudo rule names it, and before the network rules take its ID.
     expect(at("LOOK_USER=shipify-look")).toBeLessThan(at('say "The sudo rules'));
@@ -332,8 +340,8 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     const [user] = id("-un");
     const [own] = id("-gn");
     const body = fn("agent_dirs");
-    expect(body).toContain("-group shipify -type d -exec chmod g-s {} +");
-    expect(body).toContain('-group shipify -exec chgrp -h "$u" {} +');
+    expect(body).toContain('-group "$RUNNER_GROUP" -type d -exec chmod g-s {} +');
+    expect(body).toContain('-group "$RUNNER_GROUP" -exec chgrp -h "$u" {} +');
     expect(body).toContain('chmod 00700 "$d"');
     // A user whose own group has its name (as each agent's), and another group: one a folder here
     // takes already (in a box's run), or a second group of the user's (GitHub's machines).
@@ -355,7 +363,8 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
       `mkdir -m 700 "${slot}/data" && mkdir -p "${slot}/data/containers/storage" && touch "${slot}/data/containers/storage/x"`,
       `ln -s nowhere "${slot}/data/link"`,
       `[ "$(stat -c %G "${slot}/data/containers/storage")" = ${other} ] || { echo "no setgid group to mend" >&2; exit 1; }`,
-      fn("agent_dirs").replaceAll("shipify", other),
+      `RUNNER_GROUP=${other}`,
+      fn("agent_dirs"),
       `agent_dirs ${user} "${slot}"`,
       `agent_dirs ${user} "${slot}"`,
     ]);
@@ -370,13 +379,19 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
   });
 
   it("installs the sudo rules only once visudo accepts them, and takes them out if sudo's whole configuration then fails", () => {
-    expect(code).toContain('rule="shipify ALL=($agents,$LOOK_USER) NOPASSWD: ALL"');
-    expect(code).toContain("Defaults:shipify !use_pty");
+    expect(code).toContain('rule="$RUNNER_USER ALL=($agents,$LOOK_USER) NOPASSWD: ALL"');
     // As root, only the box's own update (setup 14), and not in a container (a new image is its
     // update): the same file, the same checks.
     expect(code).toContain('update_rule="shipify ALL=(root) NOPASSWD: $UPDATER"');
     expect(code).toContain("rules=$rule${update_rule:+$'\\n'$update_rule}");
-    expect(code).toContain(`printf '%s\\nDefaults:shipify !use_pty\\n%s\\n' "$head" "$rules"`);
+    expect(code).toContain(
+      `printf '%s\\nDefaults:%s !use_pty\\n%s\\n' "$head" "$RUNNER_USER" "$rules"`,
+    );
+    // GitHub's machine (setup 24): no rule of ours when its own lets the job's user start anyone.
+    const rules = setup.slice(at('say "The sudo rules'), at("# The newest runner"));
+    expect(rules).toContain(
+      'if [ -n "$ALONE" ] && sudo -u "$RUNNER_USER" sudo -n -u "$(agent_user 1)" true 2>/dev/null &&',
+    );
     expect(code).not.toMatch(/ALL=\(root\) NOPASSWD: ALL/);
     const check = at('visudo -cqf "$WORK/shipify-agents"');
     const install = at('install -m 0440 -o root -g root "$WORK/shipify-agents" "$SUDOERS"');
@@ -408,8 +423,136 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     expect(code).not.toMatch(/mkswap|fallocate|swapfile/);
   });
 
+  it("turns a Pi's radios off while the box doesn't use them: Bluetooth always, Wi-Fi on a cable (setup 27)", () => {
+    expect(setup).toMatch(/^# Setup 27: a Pi's radios off while the box doesn't use them/m);
+    // In the part an image or a container skips (its host's hardware), after the swap.
+    const radios = at('if [ -z "$IMAGE$CONTAINER" ]; then\nsay "A Pi\'s radios');
+    expect(at('say "Swap in memory (zram)"')).toBeLessThan(radios);
+    expect(radios).toBeLessThan(at("fi # the base layer"));
+
+    // The step, as it runs, on stand-ins for the Pi's files: workpi as it is (Ubuntu 24.04's
+    // config.txt, on Ethernet, its Wi-Fi down and set nowhere, its Bluetooth there).
+    const step = setup.slice(
+      at("wifi_used() {"),
+      at('\nif [ -z "$CONTAINER" ]; then\nsay "What the stacks need"'),
+    );
+    const dir = sandbox().dir;
+    const config = join(dir, "firmware", "config.txt");
+    const model = join(dir, "model");
+    const netplan = join(dir, "netplan");
+    const link = (name: string, state: string, wireless = false) => {
+      mkdirSync(join(dir, "net", name, wireless ? "wireless" : ""), { recursive: true });
+      writeFileSync(join(dir, "net", name, "operstate"), `${state}\n`);
+    };
+    const ubuntu =
+      "[all]\nkernel=vmlinuz\ncmdline=cmdline.txt\ndtparam=audio=on\nenable_uart=1\n[pi4]\narm_boost=1\n[all]\n";
+    mkdirSync(join(dir, "firmware"));
+    mkdirSync(netplan);
+    mkdirSync(join(dir, "bluetooth", "hci0"), { recursive: true });
+    writeFileSync(config, ubuntu);
+    writeFileSync(model, "Raspberry Pi 4 Model B Rev 1.5\0");
+    writeFileSync(
+      join(netplan, "50-cloud-init.yaml"),
+      "network:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n      optional: true\n",
+    );
+    link("eth0", "up");
+    link("wlan0", "down", true);
+    const run = (env: Record<string, string> = {}, more: string[] = []) => {
+      const r = bash(
+        [
+          `WORK='${dir}' IMAGE='' CONTAINER=''`,
+          'say() { echo "== $*"; }',
+          ...more,
+          step
+            .replaceAll("/boot/firmware/config.txt", config)
+            .replaceAll("/proc/device-tree/model", model)
+            .replaceAll("/sys/class/net/", `${dir}/net/`)
+            .replaceAll("/sys/class/bluetooth/", `${dir}/bluetooth/`)
+            .replaceAll("/etc/netplan/", `${netplan}/`)
+            .replaceAll("/run/netplan/", `${dir}/run-netplan/`)
+            .replaceAll("/lib/netplan/", `${dir}/lib-netplan/`),
+          'echo "went on"',
+        ],
+        { SHIPIFY_HERE: "", SHIPIFY_MANAGE: "", ...env },
+      );
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toContain("went on");
+      return r.stdout;
+    };
+    const block = (...off: string[]) =>
+      [
+        "# Written by Shipify box setup (docs/box-setup.md, setup 27): the radios this box doesn't use, off.",
+        "[all]",
+        ...off.map((o) => `dtoverlay=${o}`),
+        "# Shipify box setup: end.",
+        "",
+      ].join("\n");
+
+    // Both off, from the next restart: Shipify's lines after the Pi's own, which stay as they were.
+    const first = run();
+    expect(readFileSync(config, "utf8")).toBe(ubuntu + block("disable-bt", "disable-wifi"));
+    expect(first).toContain("  Bluetooth: off from the next restart\n");
+    expect(first).toContain(
+      "  Wi-Fi: off from the next restart, as this box is on a cable with no Wi-Fi network set\n",
+    );
+    expect(existsSync(`${config}.shipify`)).toBe(false);
+    // Run again: the same file, one block. After the restart, both are gone, and it says so.
+    run();
+    expect(readFileSync(config, "utf8")).toBe(ubuntu + block("disable-bt", "disable-wifi"));
+    rmSync(join(dir, "bluetooth", "hci0"), { recursive: true });
+    rmSync(join(dir, "net", "wlan0"), { recursive: true });
+    const after = run();
+    expect(after).toContain("  Bluetooth: off\n");
+    expect(after).toContain("  Wi-Fi: off, as this box is on a cable with no Wi-Fi network set\n");
+
+    // A line of yours after Shipify's stays, and Shipify's go last again.
+    writeFileSync(config, `${ubuntu}${block("disable-bt", "disable-wifi")}dtparam=i2c_arm=on\n`);
+    run();
+    expect(readFileSync(config, "utf8")).toBe(
+      `${ubuntu}dtparam=i2c_arm=on\n${block("disable-bt", "disable-wifi")}`,
+    );
+    writeFileSync(config, ubuntu + block("disable-bt", "disable-wifi"));
+
+    // A Wi-Fi network set later (netplan's, NetworkManager's on Ubuntu too): Wi-Fi back on, from
+    // the restart after the setup's next run. Bluetooth stays off.
+    writeFileSync(
+      join(netplan, "90-NM-home.yaml"),
+      'network:\n  wifis:\n    wlan0:\n      access-points:\n        "home": {}\n',
+    );
+    const set = run();
+    expect(readFileSync(config, "utf8")).toBe(ubuntu + block("disable-bt"));
+    expect(set).toContain("  Wi-Fi: on from the next restart, as a Wi-Fi network is set\n");
+    rmSync(join(netplan, "90-NM-home.yaml"));
+    // A Pi on Wi-Fi, set wherever: its link is up, so it stays on.
+    link("wlan0", "up", true);
+    expect(run()).toContain("  Wi-Fi: on, as this box uses it\n");
+    expect(readFileSync(config, "utf8")).toBe(ubuntu + block("disable-bt"));
+    link("wlan0", "down", true);
+
+    // A write that fails changes nothing, says so, and the setup goes on.
+    writeFileSync(config, ubuntu);
+    const failed = run({}, ["cp() { echo 'cp: No space left on device' >&2; return 1; }"]);
+    expect(readFileSync(config, "utf8")).toBe(ubuntu);
+    expect(failed).toContain(`  skipped: ${config} wasn't written (above)`);
+    expect(existsSync(`${config}.shipify`)).toBe(false);
+
+    // Any other machine, and this PC without --manage: nothing changes.
+    rmSync(model);
+    expect(run()).toContain("  skipped: only a Raspberry Pi's\n");
+    writeFileSync(model, "QEMU Virtual Machine\0");
+    expect(run()).toContain("  skipped: only a Raspberry Pi's\n");
+    writeFileSync(model, "Raspberry Pi 5 Model B Rev 1.0\0");
+    expect(run({ SHIPIFY_HERE: "1" })).toContain(
+      "  skipped: this is the PC you set it up from (no --manage), so its radios stay as they are\n",
+    );
+    expect(readFileSync(config, "utf8")).toBe(ubuntu);
+    // With --manage, a Pi 5 too: the firmware maps the same names to its own overlays.
+    run({ SHIPIFY_HERE: "1", SHIPIFY_MANAGE: "1" });
+    expect(readFileSync(config, "utf8")).toBe(ubuntu + block("disable-bt", "disable-wifi"));
+  });
+
   it("installs shellcheck, fd and sqlite3 in a step of their own, with fd under its own name for every user", () => {
-    const step = setup.slice(at('say "shellcheck, fd and sqlite3"'), at("# Shipify's Node major"));
+    const step = setup.slice(at('say "shellcheck, fd and sqlite3"'), at(NODE_CALL));
     // After the system packages and gh, where an image installs too; never in the main apt line,
     // so a machine without Ubuntu's universe still gets the rest.
     expect(at('if [ -z "$CONTAINER" ]; then\nsay "System packages"')).toBeLessThan(
@@ -426,7 +569,7 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
   });
 
   it("installs the shellcheck CI checks with, from its release and its checksum, not Ubuntu's (setup 15)", () => {
-    const step = setup.slice(at('say "shellcheck, fd and sqlite3"'), at("# Shipify's Node major"));
+    const step = setup.slice(at('say "shellcheck, fd and sqlite3"'), at(NODE_CALL));
     // Ubuntu 24.04's is 0.9.0; GitHub's machines (Ubuntu 26.04) check with 0.11.0.
     expect(code).not.toMatch(/apt_get install[^\n]*shellcheck/);
     expect(step).toContain("SHELLCHECK=0.11.0\n");
@@ -451,7 +594,7 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     const dir = mkdtempSync(join(tmpdir(), "tools-"));
     // Its shellcheck in the test's folder, not /usr/local/bin.
     const step = setup
-      .slice(at('say "shellcheck, fd and sqlite3"'), at("# Shipify's Node major"))
+      .slice(at('say "shellcheck, fd and sqlite3"'), at(NODE_CALL))
       .replaceAll("/usr/local/bin/shellcheck", join(dir, "shellcheck"));
     // Not the release: a file of the same name, whose checksum isn't the one setup holds.
     mkdirSync(join(dir, "src", "shellcheck-v0.11.0"), { recursive: true });
@@ -594,7 +737,7 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
       '"[Service]" "Type=oneshot" "ExecStart=$RESTART_SH"',
       "RESTART_SH=/usr/local/sbin/shipify-box-restart",
       'cmp -s "$WORK/restart.sh" "$RESTART_SH" || install -m 0755 "$WORK/restart.sh" "$RESTART_SH"',
-      "systemctl enable -q --now shipify-box-restart.timer",
+      "systemctl enable -q --now shipify-restart.timer",
       "if [ -d /run/systemd/system ]; then",
     ])
       expect(part, line).toContain(line);
@@ -649,6 +792,77 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     const gone = run({ asked: true, busy: true, user: false });
     expect(gone.calls).not.toContain("pgrep");
     expect(gone.calls).toContain("systemctl reboot");
+  });
+
+  it("starts again a slot whose runner stopped hearing from GitHub, never one with a job (setup 22)", () => {
+    // Nothing but a slot is named shipify-box-*: setup 21's restart was, and goes.
+    expect(code).not.toMatch(/enable -q --now shipify-box-/);
+    expect(code).toContain(
+      "rm -f /etc/systemd/system/shipify-box-restart.timer /etc/systemd/system/shipify-box-restart.service",
+    );
+    expect(code).toContain('"[Timer]" "OnBootSec=10min" "OnUnitActiveSec=5min"');
+    // The check, with stand-ins: five slots' runners, pids 1 to 5, and slot "job"'s Worker, pid 9.
+    const script = /cat > "\$WORK\/check\.sh" <<'SH'\n([\s\S]*?)\nSH\n/.exec(setup)?.[1] ?? "";
+    const dir = sandbox().dir;
+    const proc = join(dir, "proc");
+    const slots: Record<string, string> = {
+      1: "ok",
+      2: "stale",
+      3: "job",
+      4: "new",
+      5: "silent",
+      9: "job",
+    };
+    for (const [pid, name] of Object.entries(slots)) {
+      mkdirSync(join(proc, pid), { recursive: true });
+      writeFileSync(join(proc, pid, "cgroup"), `0::/system.slice/shipify-box-${name}.service\n`);
+    }
+    writeFileSync(join(proc, "uptime"), "5000.00 1.00\n");
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const stub = (name: string, body: string) =>
+      writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    stub("pgrep", `case "$*" in *Worker*) echo 9 ;; *) printf '1\\n2\\n3\\n4\\n5\\n' ;; esac`);
+    // ss: each connection, then its info line; slot "silent" has none at all.
+    const conn = (pid: number, s: number) =>
+      `0 0 10.0.0.2:4000${pid} 20.85.130.105:443 users:(("Runner.Listener",pid=${pid},fd=9))\\n\\tcubic lastsnd:${s * 1000} lastrcv:${s * 1000}`;
+    stub(
+      "ss",
+      `printf '${[conn(1, 40), conn(2, 900), conn(3, 900), conn(4, 900)].join("\\n")}\\n'`,
+    );
+    // Up since second 100, but slot "new" since second 4900; restarts are noted.
+    stub(
+      "systemctl",
+      `case "$1" in show) [ "$5" = shipify-box-new.service ] && echo 4900000000 || echo 100000000 ;; restart) echo "$2" >> ${dir}/restarted ;; esac`,
+    );
+    const r = spawnSync("sh", ["-c", script.replaceAll("/proc/", `${proc}/`)], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    });
+    expect(readFileSync(join(dir, "restarted"), "utf8").trim().split("\n")).toEqual([
+      "shipify-box-stale.service",
+      "shipify-box-silent.service",
+    ]);
+    expect(r.stdout).toContain(
+      "shipify-box-stale: its runner has heard nothing from GitHub for 900+ s",
+    );
+  });
+
+  it("lets a memory kill stop one process, never its slot and its run: OOMPolicy=continue (setup 23)", () => {
+    expect(setup).toMatch(/^# Setup 23: a memory kill stops one process, never its slot/m);
+    // One drop-in for every shipify-box-* unit, so a slot added later has it too; never in a
+    // container, whose slots aren't systemd's.
+    const step = at('say "A memory kill stops one process, never its slot"');
+    const part = setup.slice(setup.lastIndexOf("\nif ", step), setup.indexOf("\nfi\n", step));
+    expect(part).toContain('if [ -z "$CONTAINER" ] && [ -d /run/systemd/system ]; then');
+    expect(part).toContain('"[Service]" "OOMPolicy=continue"');
+    expect(part).toContain(
+      'put_file "$WORK/oom.conf" /etc/systemd/system/shipify-box-.service.d/50-oom.conf; then systemctl daemon-reload',
+    );
+    // A daemon-reload takes it, with no slot restarted: a box's own update applies it as it is.
+    expect(part).not.toMatch(/systemctl (restart|stop)/);
+    // Before the slots' services start, so a new box's slots start with it.
+    expect(step).toBeLessThan(at('install_unit "$WORK/shipify-box-$name.service"'));
   });
 
   it("starts every box on Ubuntu 26.04 with one network: none in its initrd, made again as a kernel update makes it (setup 20)", () => {
@@ -928,7 +1142,7 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
         "-c",
         [
           "set -euo pipefail",
-          'IMAGE="" CONTAINER=""',
+          'IMAGE="" CONTAINER="" ALONE=""',
           `say() { printf '\\n== %s\\n' "$*"; }`,
           'apt_get() { echo "E: Unable to locate package podman" >&2; return 100; }',
           step,
@@ -992,7 +1206,8 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     expect(check).toContain("for sock in /run/docker.sock /run/podman/podman.sock; do");
     expect(check).toContain('if sudo -u "$u" test -w "$sock"; then');
     // Where Podman is: each agent's range, and on one slot the whole way, with a run's names.
-    expect(check).toContain('if [ -z "$CONTAINER" ] && command -v podman >/dev/null; then');
+    // Not on GitHub's machine (setup 24): it has no lab.
+    expect(check).toContain('if [ -z "$CONTAINER$ALONE" ] && command -v podman >/dev/null; then');
     expect(check).toContain("unshare cat /proc/self/uid_map");
     const lab = setup.slice(at("podman_as() {"), proof);
     for (const step of [
@@ -1292,16 +1507,17 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     expect(record).toBeGreaterThan(proof);
     const check = setup.slice(proof, record);
     for (const wall of [
-      'sudo -u shipify sudo -n -u "$u" true',
-      'wall "$u" /home/shipify',
-      'wall "$u" "$RUNNER_HOME/_work"',
+      'sudo -u "$RUNNER_USER" sudo -n -u "$u" true',
+      // The runner's home and its jobs' folder (on GitHub's machine, setup 24: the job's own).
+      'closed=("$RUNNER_USER_HOME")',
+      'closed+=("$RUNNER_HOME/_work")',
+      'for p in "${closed[@]}"; do wall "$u" "$p"; done',
       'wall "$u" "/proc/$listener/environ"',
       'wall "$u" "$AGENT_ROOT/$(agent_user "$j")"',
       // The look server's user (setup 16): the runner starts it, and it reads nothing of the
       // runner's, nor a slot's runs.
-      'sudo -u shipify sudo -n -u "$LOOK_USER" true',
-      'wall "$LOOK_USER" /home/shipify',
-      'wall "$LOOK_USER" "$RUNNER_HOME/_work"',
+      'sudo -u "$RUNNER_USER" sudo -n -u "$LOOK_USER" true',
+      'for p in "${closed[@]}"; do wall "$LOOK_USER" "$p"; done',
       'wall "$LOOK_USER" "/proc/$listener/environ"',
       'wall "$LOOK_USER" "$AGENT_ROOT/$(agent_user "$k")"',
       // The agent's memory, where its login is: a command reads only its own children's.
@@ -1404,12 +1620,18 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     const dir = sandbox().dir;
     const end = setup
       .slice(
-        at("SANDBOX_OPEN=/etc/shipify/sandbox-open"),
+        at("# Setup 14: a check that fails leaves its mark"),
         at('echo "  done: $RUNNER_SLOTS agent(s)'),
       )
       .replaceAll("/etc/shipify", dir);
     const run = (walls: string) =>
-      bash(["SETUP_VERSION=14", `walls='${walls}'`, end, "echo passed"]);
+      bash([
+        "SETUP_VERSION=14 ALONE=",
+        `SANDBOX_OPEN=${dir}/sandbox-open`,
+        `walls='${walls}'`,
+        end,
+        "echo passed",
+      ]);
     const failed = run("");
     expect(failed.status).toBe(1);
     expect(failed.stdout).toContain(
@@ -1423,6 +1645,309 @@ describe("box/setup.sh: setup 5, checked without a box", () => {
     expect(existsSync(join(dir, "sandbox-open"))).toBe(false);
     // Before the record: a box whose check failed keeps its old version, and tries again.
     expect(at("SANDBOX_OPEN=/etc/shipify/sandbox-open")).toBeLessThan(at("record() {"));
+  });
+
+  it("runs its sandbox layer alone on GitHub's machine: one slot, the job's user, fail closed (setup 24, ADR 0083)", () => {
+    expect(setup).toMatch(/^# Setup 24 \(ADR 0083\): the setup is in three layers/m);
+    // One value, and nothing else: a wrong one stops before anything.
+    expect(code).toContain('LAYER=${SHIPIFY_LAYER:-}\nALONE=""\ncase "$LAYER" in');
+    expect(code).toContain('  "" | node) ;;\n  sandbox) ALONE=1 ;;');
+    // Alone, no settings file: it registers nothing.
+    expect(code).toContain('if [ -z "$IMAGE$LAYER" ]; then');
+    // The base layer and the box layer are a box's alone; the sandbox layer is between them.
+    const within = (from: string, to: string, ...says: string[]) => {
+      const part = setup.slice(at(from), at(to));
+      for (const s of says) expect(part, s).toContain(s);
+    };
+    within(
+      "# ---------------------------------------------------------------- the base layer",
+      "fi # the base layer",
+      'if [ -z "$ALONE" ]; then\nif [ -z "$CONTAINER" ]; then\nsay "System packages"',
+      'say "Automatic updates"',
+      'say "Swap in memory (zram)"',
+      'say "What the stacks need"',
+      'say "SSH: keys only"',
+    );
+    within(
+      "# ---------------------------------------------------------------- the box layer",
+      "fi # the box layer's runners",
+      'if [ -z "$ALONE" ]; then\n',
+      'say "The GitHub runners',
+      'say "The slots as services',
+      'say "The updates waiting now"',
+    );
+    within(
+      "fi # the base layer",
+      "# ---------------------------------------------------------------- the box layer",
+      "say \"The agents' users",
+      "say \"The look server's user",
+      'say "The sudo rules',
+    );
+    expect(setup.slice(at("TOOL_DIR=/opt/shipify/tool"), at("# The agents' own users"))).toMatch(
+      /^if \[ -z "\$ALONE" \]; then\nsay "The machine's tools/m,
+    );
+    expect(code).toContain('if [ -n "$ALONE" ]; then\n  : # GitHub\'s machine has no lab');
+    // The job's user, never root, and one slot.
+    const user = setup.slice(
+      at('if [ -n "$ALONE" ]; then\n  RUNNER_USER=${SUDO_USER:-}'),
+      at("  say \"The job's user"),
+    );
+    expect(bash(["ALONE=1 SUDO_USER=root", user, "fi"]).status).toBe(1);
+    expect(bash(["ALONE=1 SUDO_USER=runner", user, "fi"]).status).toBe(0);
+    expect(bash(["ALONE=1 SUDO_USER=", user, "fi"]).stdout).toContain(
+      "The sandbox layer alone runs with sudo from the job's own user.",
+    );
+    expect(code).toContain('[ -z "$ALONE" ] || RUNNER_SLOTS=1');
+    // Fail closed: the mark goes on as the layer starts, before the agents' users, and comes off
+    // only once the check passes; then the layer ends, before anything of a box's.
+    const mark = at('echo "the sandbox layer hasn\'t passed its check" > "$SANDBOX_OPEN"');
+    expect(mark).toBeLessThan(at("say \"The agents' users"));
+    const done = at('say "Done: the sandbox layer, checked, so this run\'s agent may start"');
+    expect(done).toBeGreaterThan(at('rm -f "$SANDBOX_OPEN"'));
+    expect(done).toBeLessThan(at("# cloud-init off, once the box is set up"));
+    expect(done).toBeLessThan(at("record() {"));
+    // Its runner's own folder, from its process, closed when it's outside the home.
+    expect(code).toContain("worker=$(pgrep -f 'bin/Runner\\.Worker' | head -n 1 || true)");
+    expect(code).toContain('chmod go-rwx "$RUNNER_DIR"');
+  });
+
+  it("installs the base layer's Node and pnpm alone on GitHub's machine, the box's own way (setup 24, ADR 0083)", () => {
+    // One function, the base layer's and LAYER=node's: one way to install them everywhere.
+    const install = fn("node_and_pnpm");
+    expect(install).toContain(
+      'for b in node npm npx; do ln -sf "/opt/node/bin/$b" "/usr/local/bin/$b"; done',
+    );
+    expect(install).toContain(
+      'for b in pnpm pnpx; do ln -sf "/opt/node/bin/$b" "/usr/local/bin/$b"; done',
+    );
+    expect(code.match(/^\s*node_and_pnpm$/gm)).toHaveLength(2);
+    // Alone, it stops right after them, before anything of the base layer's, with no settings file.
+    const alone =
+      'if [ "$LAYER" = node ]; then\n  node_and_pnpm\n  echo "  $(node --version), pnpm $(pnpm --version)"\n  exit 0\nfi';
+    expect(code).toContain(alone);
+    expect(at(alone)).toBeLessThan(
+      at("# ---------------------------------------------------------------- the base layer"),
+    );
+    expect(at("NODE=26")).toBeLessThan(at(alone));
+    // The base layer still calls it, then clears what setup 17 and before left (a box's alone).
+    expect(at(NODE_CALL)).toBeGreaterThan(at('say "shellcheck, fd and sqlite3"'));
+    expect(fn("node_and_pnpm")).not.toContain("corepack");
+  });
+
+  /** The view's own script, as the sandbox layer writes it (setup 26). */
+  const VIEW_OPEN = "  cat > \"$WORK/view\" <<'SH'\n";
+  const viewScript = () =>
+    setup.slice(
+      at(VIEW_OPEN) + VIEW_OPEN.length,
+      at('SH\n  install -m 0755 -o root -g root "$WORK/view" "$VIEW"'),
+    );
+
+  it("writes the view on GitHub's machine alone, root's, before the check: the disk read-only to the agents and the look server (setup 26, ADR 0084)", () => {
+    expect(setup).toMatch(/^# Setup 26 \(ADR 0084\): on GitHub's machine/m);
+    // The path the CLI starts them through, and only in the sandbox layer alone.
+    expect(code).toContain(`VIEW=${VIEW}\nif [ -n "$ALONE" ]; then\n  say "The view`);
+    expect(code).toContain('install -m 0755 -o root -g root "$WORK/view" "$VIEW"');
+    // After the fail-closed mark, before the check that proves it.
+    const written = at('install -m 0755 -o root -g root "$WORK/view" "$VIEW"');
+    expect(written).toBeGreaterThan(
+      at('echo "the sandbox layer hasn\'t passed its check" > "$SANDBOX_OPEN"'),
+    );
+    expect(written).toBeLessThan(at('say "Checking the sandbox"'));
+    const view = viewScript();
+    // Never a program from /usr/local, which GitHub's image leaves open to every user.
+    expect(view).toContain("PATH=/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\n");
+    // A mount namespace of its own, its mounts never seen outside it.
+    expect(view).toContain("exec unshare --mount --propagation private -- sh -euc '");
+    // The home, /tmp and /var/tmp bound onto themselves first, then the disk's own mount read-only.
+    const binds = view.indexOf(
+      'for d in "$3" /tmp /var/tmp; do\n  [ ! -d "$d" ] || mount --rbind "$d" "$d"\ndone',
+    );
+    expect(binds).toBeGreaterThan(0);
+    expect(view.indexOf("mount -o remount,bind,ro /")).toBeGreaterThan(binds);
+    // Its folder found again through the binds, after them.
+    expect(view.indexOf('cd -- "$PWD" 2>/dev/null || cd /')).toBeGreaterThan(
+      view.indexOf("mount -o remount,bind,ro /"),
+    );
+    // Then the user, its group and groups, with an environment of its own, as sudo gives it.
+    expect(view).toContain(
+      'exec setpriv --reuid "$u" --regid "$g" --init-groups --reset-env -- "$@"',
+    );
+    // Run for real, as this test's user: only the sandbox's users, a command, and root.
+    const file = join(mkdtempSync(join(tmpdir(), "view-")), "view");
+    writeFileSync(file, view);
+    const run = (...args: string[]) => spawnSync("sh", [file, ...args], { encoding: "utf8" });
+    for (const [args, says] of [
+      [[], "view: no user is none of the sandbox's users"],
+      [["root", "true"], "view: root is none of the sandbox's users"],
+      [["runner", "true"], "view: runner is none of the sandbox's users"],
+      [["shipify-agent-10", "true"], "view: shipify-agent-10 is none of the sandbox's users"],
+      [["shipify-agent-1"], "view: no command for shipify-agent-1"],
+    ] as const) {
+      const r = run(...args);
+      expect(r.status, args.join(" ")).toBe(126);
+      expect(r.stderr.trim()).toBe(says);
+    }
+    if (process.getuid?.() !== 0) {
+      const r = run("shipify-look", "true");
+      expect(r.status).toBe(126);
+      expect(r.stderr.trim()).toBe("view: runs as root");
+    }
+    const sc = spawnSync("shellcheck", ["-S", "warning", "-s", "sh", file], { encoding: "utf8" });
+    if (!sc.error) expect(sc.stdout).toBe("");
+    // The check's starts go the way a run's do: the view there, sudo on a box.
+    const asUser = setup.slice(at("as_user() {"), setup.indexOf("\n", at("as_user() {")));
+    const dir = mkdtempSync(join(tmpdir(), "as-"));
+    const fake = `#!/bin/sh\necho "view $*"\n`;
+    writeFileSync(join(dir, "view"), fake, { mode: 0o755 });
+    const as = (alone: string) =>
+      bash([
+        `ALONE=${alone} VIEW=${dir}/view`,
+        'sudo() { echo "sudo $*"; }',
+        asUser,
+        "as_user shipify-agent-1 test -w /opt",
+      ]).stdout;
+    expect(as("1")).toBe("view shipify-agent-1 test -w /opt\n");
+    expect(as("")).toBe("sudo -u shipify-agent-1 test -w /opt\n");
+  });
+
+  it("proves on every machine that no agent nor the look server changes what the job runs after it, and that each agent writes its own folder and /tmp (setup 26)", () => {
+    const part = setup.slice(
+      at("# The disk (setup 26, ADR 0084), on every machine"),
+      at("# The view itself (setup 26)"),
+    );
+    // Inside the check, so a wall open leaves the mark and no agent starts; on a box too.
+    expect(at("# The disk (setup 26, ADR 0084)")).toBeGreaterThan(at("walls=ok"));
+    expect(at("# The disk (setup 26, ADR 0084)")).toBeLessThan(at('rm -f "$SANDBOX_OPEN"'));
+    expect(part).not.toMatch(/^\s*if \[ -n "\$ALONE" \]/m);
+    // Run for real, with a machine that answers through a stand-in for as_user.
+    const dir = mkdtempSync(join(tmpdir(), "disk-"));
+    mkdirSync(join(dir, "tool"));
+    const check = (answers: string) =>
+      bash([
+        `RUNNER_SLOTS=2 LOOK_USER=shipify-look AGENT_ROOT=/srv TOOL_DIR=${dir}/tool ALONE= VIEW=/etc/shipify/view`,
+        'agent_user() { echo "shipify-agent-$1"; }',
+        `as_user() { echo "$*" >> ${dir}/calls; case "$*" in ${answers} esac; }`,
+        "walls=ok",
+        part,
+        'echo "walls=$walls"',
+      ]);
+    // Every start works, every place is closed but each agent's own folder and /tmp.
+    const fine =
+      '*" true") return 0 ;; "shipify-agent-1 test -w /srv/shipify-agent-1" | "shipify-agent-2 test -w /srv/shipify-agent-2" | *" test -w /tmp") return 0 ;; *) return 1 ;;';
+    expect(check(fine).stdout).toBe("walls=ok\n");
+    const calls = readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
+    for (const u of ["shipify-agent-1", "shipify-agent-2", "shipify-look"]) {
+      expect(calls).toContain(`${u} true`);
+      expect(calls).toContain(`${u} test -w /opt`);
+      expect(calls).toContain(`${u} test -w ${dir}/tool`);
+      expect(calls).toContain(`${u} test -w /usr/local/bin`);
+    }
+    expect(calls).toContain("shipify-agent-2 test -w /srv/shipify-agent-2");
+    expect(calls).toContain("shipify-agent-1 test -w /tmp");
+    // The look server needs no folder of its own.
+    expect(calls).not.toContain("shipify-look test -w /tmp");
+    // The look server can change /usr/local/bin: said, and not passed.
+    expect(check(`"shipify-look test -w /usr/local/bin") return 0 ;; ${fine}`).stdout).toBe(
+      "  ✗ shipify-look can change /usr/local/bin\nwalls=\n",
+    );
+    // An agent that can't write /tmp: its runs would fail.
+    expect(check(`"shipify-agent-2 test -w /tmp") return 1 ;; ${fine}`).stdout).toBe(
+      "  ✗ shipify-agent-2 can't write /tmp, so its runs would fail\nwalls=\n",
+    );
+    // A start that fails proves nothing: said, and its probes not run.
+    rmSync(join(dir, "calls"));
+    expect(check(`"shipify-agent-1 true") return 1 ;; ${fine}`).stdout).toBe(
+      "  ✗ shipify-agent-1 doesn't start as a run starts it\nwalls=\n",
+    );
+    expect(readFileSync(join(dir, "calls"), "utf8")).not.toContain("shipify-agent-1 test");
+    // The raw disk's group is refused too.
+    expect(code).toContain(
+      'docker | adm | sudo | admin | wheel | lxd | systemd-journal | disk | "$RUNNER_GROUP")',
+    );
+  });
+
+  it("proves the view itself on GitHub's machine, in a user namespace too, and closes nothing on the disk: no walk left (setup 26)", () => {
+    const part = setup.slice(
+      at("# The view itself (setup 26)"),
+      at("# The agents' network (setup 9): its rules loaded"),
+    );
+    expect(part).toMatch(/^# The view itself[\s\S]*?\nif \[ -n "\$ALONE" \]; then\n/);
+    expect(part).toContain(
+      "unshare -r -m sh -c 'mount -o remount,bind,rw / || mount -o remount,rw /;",
+    );
+    const dir = mkdtempSync(join(tmpdir(), "probe-"));
+    const check = (asUser: string) =>
+      bash([
+        `RUNNER_SLOTS=1 LOOK_USER=shipify-look ALONE=1 VIEW=/etc/shipify/view`,
+        'agent_user() { echo "shipify-agent-$1"; }',
+        asUser,
+        "walls=ok",
+        part.replaceAll("/etc/shipify/view-check", `${dir}/view-check`),
+        'echo "walls=$walls"',
+      ]);
+    // Through the view every write is refused: passed, and the probe is gone.
+    const shut = check("as_user() { return 1; }");
+    expect(shut.stdout).toBe(
+      "  the disk: read-only to each agent and the look server, but for their home, /tmp and /var/tmp\nwalls=ok\n",
+    );
+    expect(readdirSync(dir)).toEqual([]);
+    // With no view (the plain disk, as this test's user), the probe sees it open for each of them.
+    const open = check('as_user() { shift; "$@"; }');
+    expect(open.stdout).toBe(
+      "  ✗ shipify-agent-1 can change the disk through the view (/etc/shipify/view)\n  ✗ shipify-look can change the disk through the view (/etc/shipify/view)\nwalls=\n",
+    );
+    expect(readdirSync(dir)).toEqual([]);
+    // A write that got through, whatever the command's exit said.
+    expect(check('as_user() { shift; "$@"; return 1; }').stdout).toContain(
+      "  ✗ shipify-agent-1 can change the disk through the view",
+    );
+    // The walk, and setup 25's read before it, are gone: the check closes nothing.
+    expect(code).not.toContain("chmod o-w");
+    expect(code).not.toContain("-perm -0002");
+    expect(code).not.toContain("xargs -0 -r -n 8 -P 16");
+  });
+
+  it("walls the agents off Azure's host address and proves it, and proves no agent uses sudo or a group that gives the machine (setup 24)", () => {
+    // The table refuses 168.63.129.16, after DNS, which stays open.
+    const table = bash([agentsNet(), "agents_net '998'"]).stdout;
+    expect(table).toContain("168.63.129.16");
+    expect(table.indexOf("th dport 53 accept")).toBeLessThan(table.indexOf("168.63.129.16"));
+    // Loaded at once on GitHub's machine: it lives for one job, so no service.
+    expect(code).toContain('if nft -f "$AGENTS_NET"; then');
+    expect(code).toContain(
+      "command -v nft >/dev/null || apt_get install -y -q nftables || { apt_update && apt_get install -y -q nftables; }",
+    );
+    const check = setup.slice(at('say "Checking the sandbox"'), at("# --manage last"));
+    // The job's folders, which it names, and its process's environment.
+    expect(check).toContain('read -r -a named <<<"${SHIPIFY_WALLS:-}"');
+    expect(check).toContain('closed+=("/proc/$worker/environ")');
+    // Root reaches the wireserver, no agent nor the look server does.
+    expect(check).toContain('if reaches "" 168.63.129.16 80; then');
+    expect(check).toContain('if reaches "$u" 168.63.129.16 80; then');
+    // No sudo, read as root (no try logged), read whole so pipefail can't hide a match; a real run
+    // of it, with sudo's two answers.
+    const rule = check.slice(
+      check.indexOf('  case "$(sudo -n -l -U "$u"'),
+      check.indexOf("  esac", check.indexOf('  case "$(sudo -n -l -U "$u"')) + "  esac".length,
+    );
+    const said = (answer: string) =>
+      bash([
+        `sudo() { printf '%s\\n' ${JSON.stringify(answer)}; for _ in $(seq 1 2000); do echo "  (ALL) ALL"; done; }`,
+        "u=shipify-agent-1 walls=ok",
+        rule,
+        'echo "walls=$walls"',
+      ]).stdout;
+    expect(said("User shipify-agent-1 may run the following commands on gh:")).toBe(
+      "  ✗ shipify-agent-1 may use sudo\nwalls=\n",
+    );
+    expect(said("User shipify-agent-1 is not allowed to run sudo on gh.")).toBe("walls=ok\n");
+    expect(check).toContain(
+      'docker | adm | sudo | admin | wheel | lxd | systemd-journal | disk | "$RUNNER_GROUP")',
+    );
+    // Its own memory: set on GitHub's machine when lower, never on a box (yours to set).
+    expect(check).toContain(
+      'if [ -n "$ALONE" ] && [ "$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 0)" -lt 1 ]; then',
+    );
   });
 });
 
@@ -2138,6 +2663,12 @@ describe("box/remove.sh: Shipify off a machine, the machine's own left (setup 9)
       "rm -rf /home/shipify /srv/shipify-agent-* /opt/shipify",
       "sed -i -e '/^shipify-agent-[0-9]*$/d' -e '/^shipify-look$/d' \"$deny\"",
       "/etc/sudoers.d/shipify-agents /etc/needrestart/conf.d/50-shipify-box.conf",
+      // Setup 22: the slots' check goes; setup 21's restart takes its new name and stays.
+      "systemctl disable --now -q shipify-slots-check.timer",
+      "/usr/local/sbin/shipify-slots-check",
+      // Setup 23: the slots' memory rule goes with them.
+      "rm -rf /etc/systemd/system/shipify-box-.service.d",
+      'mv "/etc/systemd/system/shipify-box-restart.$x" "/etc/systemd/system/shipify-restart.$x"',
     ])
       expect(code, step).toContain(step);
     // An agent's ranges go before its user, its processes before both: its containers' too, which

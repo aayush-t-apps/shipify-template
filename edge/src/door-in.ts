@@ -42,13 +42,13 @@ import {
   NEEDS_YOU_LABEL,
   notebookText,
   type Picked,
+  PROJECT_LABEL,
   type Problem,
   pickerAsked,
   pickLabel,
   pickLine,
   pickOf,
   pickWords,
-  PROJECT_LABEL,
   pingText,
   problem,
   readFrom,
@@ -61,12 +61,14 @@ import {
   withUpcoming,
   wordOf,
 } from "../../cli/contracts/index.ts";
+import { askBackup } from "./alerts.ts";
 import { recall, remember, share, shared } from "./cache.ts";
 import { capture, newChatIn } from "./capture.ts";
 import type { Channel, Message, Shown, Tapped } from "./channels/channel.ts";
 import { channelOf } from "./channels/index.ts";
 import {
   ALREADY,
+  BACKUP_ASKED,
   bareCommand,
   fromCommand,
   GOT_IT,
@@ -80,6 +82,7 @@ import {
   NEEDS_WORDS,
   NO_BOX,
   NO_PICK,
+  ON_BACKUP,
   ONLY_ACK,
   ONLY_YOURS,
   PICK_BUTTONS,
@@ -127,6 +130,7 @@ import {
   type TaskRead,
   taskHead,
   tasksAnswer,
+  withBackup,
 } from "./guide.ts";
 import { keepModel, yourModel } from "./model.ts";
 import {
@@ -330,7 +334,7 @@ async function answerAtOnce(
       openIssues(gh).catch(() => null),
     ]);
     if (!list || !open) return { text: UNREAD_GITHUB, answer: "pin" };
-    const p = pinOf(gh, list, open);
+    const p = pinOf(gh, list, open, s.backup);
     if (await pin(env, deps, m.chat, p.text, p.shown, true))
       return { text: "", answer: "pinned", quiet: true };
     return { text: PIN_UNTAKEN, answer: "pin" };
@@ -342,7 +346,7 @@ async function answerAtOnce(
     ]);
     if (!list) return { text: UNREAD_GITHUB, answer: "ping" };
     return {
-      text: pingText(toBoxes(list), status?.record?.watch.last, deps.now()),
+      text: withBackup(pingText(toBoxes(list), status?.record?.watch.last, deps.now()), s.backup),
       answer: "ping",
     };
   }
@@ -813,12 +817,35 @@ async function write(
         alone: true,
       },
     });
-  const online = await runners(gh, now, 30_000)
-    .then((list) => toBoxes(list).some((b) => b.online))
-    .catch(() => true);
   const got = model ? `${GOT_IT(task)} · ${model}` : GOT_IT(task);
-  return say(online ? got : `${got}\n${NO_BOX}`, "written", {
+  const away = await noBox(gh, s, now, log);
+  return say(away ? `${got}\n${away}` : got, "written", {
     shown,
     ack: { spent: true },
   });
+}
+
+/**
+ * What "Got it" adds while no box is online, or "" when one is (or the runners can't be read). With
+ * a box set up, GitHub's machines take the run (ADR 0083): said when the backup is on, and asked for
+ * at once when it isn't, so your words don't wait for the watch's next look.
+ */
+async function noBox(
+  gh: GitHub,
+  s: Settings,
+  now: number,
+  log: ReturnType<typeof logOf>,
+): Promise<string> {
+  const boxes = await runners(gh, now, 30_000)
+    .then(toBoxes)
+    .catch(() => undefined);
+  if (!boxes || boxes.some((b) => b.online)) return "";
+  if (!boxes.length) return NO_BOX;
+  if (s.backup) return ON_BACKUP;
+  const asked = await askBackup(gh, now).catch((e) => {
+    log.warn("door.in.backup", { why: String((e as Error)?.message ?? e).slice(0, 200) });
+    return false;
+  });
+  if (asked) log.info("door.in.backup", { asked: true });
+  return asked ? BACKUP_ASKED : NO_BOX;
 }

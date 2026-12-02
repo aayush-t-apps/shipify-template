@@ -55,7 +55,11 @@ globalThis.fetch = async (url, init = {}) => {
     s.rules[path.split("/")[3]] = JSON.parse(init.body).rules;
     return json(200, { result: {} });
   }
-  if (path.endsWith("/subdomain")) return json(200, { result: { enabled: true } });
+  // Every Worker is there but those the test lists as missing.
+  if (path.endsWith("/subdomain"))
+    return (s.missing ?? []).some((w) => path === "/workers/scripts/" + w + "/subdomain")
+      ? json(404, { errors: [{ code: 10007 }] })
+      : json(200, { result: { enabled: true } });
   if (path === "/workers/domains" && method === "GET") return json(200, { result: [] });
   return json(404, { errors: [{ message: "not faked: " + path }] });
 };
@@ -399,5 +403,65 @@ describe("storage: Durable Objects (ADR 0068)", () => {
     expect(p.stdout).toContain("No preview: this app has Durable Objects");
     expect(a.calls()).toEqual([]);
     expect(a.api().calls).toEqual([]);
+  });
+});
+
+describe("notifications: the notify option (ADR 0082)", () => {
+  const binding = (app: string, entrypoint = "Page", props = `{ "app": "${app}" }`) =>
+    `"services": [{ "binding": "NOTIFY", "service": "shipify-notify", "entrypoint": "${entrypoint}", "props": ${props} }]`;
+  /** An app with notify and no storage: production's binding, and staging's own. */
+  const notified = (
+    a: ReturnType<typeof app>,
+    top = binding("notes"),
+    staging = binding("notes-staging"),
+  ) =>
+    writeFileSync(
+      join(a.dir, "wrangler.jsonc"),
+      `{\n  "name": "notes",\n  ${top},\n  "env": { "staging": { "name": "notes-staging", ${staging} } },\n  "vars": {}\n}\n`,
+    );
+
+  it("deploys each Worker with its binding as itself, and a PR keeps its preview", () => {
+    const a = app({ staging: true });
+    notified(a);
+    for (const env of [{}, { SHIPIFY_ENV: "staging" }] as Record<string, string>[]) {
+      const r = a.run("deploy", env);
+      expect(r.status, r.stderr).toBe(0);
+    }
+    expect(a.api().calls).toContain("GET /workers/scripts/shipify-notify/subdomain");
+    const p = a.run("preview");
+    expect(p.status, p.stderr).toBe(0);
+    expect(p.stdout).toContain("url=https://pr-7-notes-staging.sub.workers.dev");
+  });
+
+  it.each([
+    ["the edge's way in", binding("notes", "Notify"), binding("notes-staging")],
+    ["another app's name", binding("other"), binding("notes-staging")],
+    ["no app", binding("notes", "Page", "{}"), binding("notes-staging")],
+    [
+      "more in its props",
+      binding("notes", "Page", '{ "app": "notes", "to": "me" }'),
+      binding("notes-staging"),
+    ],
+    ["staging as production", binding("notes"), binding("notes")],
+  ])("stops before any change on %s", (_, top, staging) => {
+    const a = app({ staging: true });
+    notified(a, top, staging);
+    for (const command of ["deploy", "preview"]) {
+      const r = a.run(command);
+      expect(r.status, command).toBe(1);
+      expect(r.stderr).toContain("ADR 0082");
+    }
+    expect(a.calls()).toEqual([]);
+  });
+
+  it("stops before any change when notify isn't deployed on the account, and says who deploys it", () => {
+    const a = app({ staging: false });
+    notified(a);
+    const cf = JSON.parse(readFileSync(join(a.dir, "cf.json"), "utf8"));
+    writeFileSync(join(a.dir, "cf.json"), JSON.stringify({ ...cf, missing: ["shipify-notify"] }));
+    const r = a.run("deploy");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("notify isn't deployed on this Cloudflare account");
+    expect(a.calls()).toEqual([]);
   });
 });

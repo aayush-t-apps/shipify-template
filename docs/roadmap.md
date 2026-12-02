@@ -26,7 +26,8 @@ pipeline (ADR 0048).
      (Cloudflare Vectorize) only if GitHub's search by meaning proves not enough, or goes; a
      Zotero tool (its free Web API, as a plug-in) if you work from papers.
 4. **Chat channels beyond Telegram** (Discord, email), each one channel in `edge/` with its
-   conformance test. (Notifications without Telegram are the web chat's own now: ADR 0050.)
+   conformance test. (Notifications without Telegram are the web chat's own now, through notify:
+   ADR 0050, ADR 0082.)
 5. **The rest of ADR 0038** (its builds made pi, then OpenCode, agents through one setup), each
    built when you ask for it:
    - **Notion as your outward side:** `share` and `share thread` put a reply or a conversation on a
@@ -136,21 +137,28 @@ may do, old run files of what never closes, and a removal never lost: done in ta
 2. **One browser in the stacks' `make setup`:** `playwright install --only-shell`, since tests run
    headless: about 190 MB less on a box's first setup of a project.
 
-From the web chat to a reply (task #673, measured on homepi over 54 runs, 2026-11-05): a new chat
-answers in its thinking time plus 37–56 s, a staying run in its thinking time plus 4–11 s. Done
-then: a reply shows within 5 s of landing (the edge keeps a read 4 s, not 8), a stay's marks go on
-as its agent starts, and a box checks the labels once a day. Done since (task #785): the secret
+From the web chat to a reply (ADR 0081, one short answer timed link by link on workpi,
+2026-11-23): GitHub 16 s (its queue 4, the worker's start 5.7, "Set up job" 5.1), Shipify 29 s, the
+agent 7.5 s; over 52 runs, a new chat's fixed time was about 40 s, a staying run's 4–11 s. Done in
+task #673: a reply shows within 5 s of landing (the edge keeps a read 4 s, not 8), a stay's marks go
+on as its agent starts, and a box checks the labels once a day. Done since (task #785): the secret
 scan runs beside `make verify`, and decide and apply take plan's read token unless think ran long;
-(task #803) the runner's own cache of actions (box setup 19), so "Set up job" downloads no action
-a box's workflows pin. What's left:
+(task #803) the runner's own cache of actions (box setup 19), so "Set up job" downloads no action a
+box's workflows pin. It still loads each `uses:` step's definition, run or skipped: about 0.2 s
+each, 3 s for the run job's 15 token steps (measured; a script of Shipify's own in their place was
+narrowed out, ADR 0081). Done in ADR 0081 (about 3–5 s off a new chat's reply): a talk run's agent
+reads with plan's token, plan keeps its repo list a day, a think's marks go on as it starts, and two
+timing lines inside think's start-up and apply's tell. What's left:
 
 3. **A reply's push before its files:** the box tells the door of a reply in one upload with its
    files (up to 50 MB), and the door rings your phone only after it read them all. Telling first,
    then sending the files, rings it at once.
-4. **A first answer in seconds needs the direct layer (Later, 8):** of a new chat's 37–56 s
-   besides thinking, about 18 s is GitHub's (its queue, a runner taking the job and starting it,
-   "Set up job"). A job for each message can't go under that, and a staying run's 4–11 s is the
-   floor of this design.
+4. **A first answer in seconds needs the direct layer (Later, 8):** of a new chat's fixed time,
+   about 16 s is GitHub's (its queue, a runner taking the job and starting it, "Set up job"). A job
+   for each message can't go under that, and a staying run's 4–11 s is the floor of this design.
+5. **What think's start-up and apply's tell hold:** their new lines (ADR 0081) show where those
+   14 s go. A change for them, if the lines show one worth it, is a task of its own: the look server
+   started sooner, Node's compile cache (0.1 s a start), the tell before the status.
 
 ## Kept current and safe (task #673, 2026-11-05)
 
@@ -185,6 +193,12 @@ checks live. What's left:
    the edge, as a second mailbox for the same loop a stay runs; its own ADR when a need shows.
 9. **Small, for when each is next touched:** two of Claude Code's names live outside its adapter
    (its plan's limit windows in `cli/lib/runs.ts`, and `box/peek.mjs` reading its session files).
+10. **More from notify** (ADR 0082), each a change of its own: Telegram and mail as notify's ways
+    out (one part each in `notify/src/out/`, one more kind of device; no call changes); Shipify's
+    repeats rung on the minute by notify's alarm, not the watch's 5-minute tick; and alerts to all
+    of a person's phones from an app, which needs a sign-in and a design of its own.
+11. **With Shipify 0.2.0:** take out `ci.yml`'s one-time step that takes the edge's old
+    `WEB_PUSH_KEY` and device lists off (ADR 0082), once every copy has deployed it.
 
 ## Not planned
 

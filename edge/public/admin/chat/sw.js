@@ -49,7 +49,8 @@ sw.addEventListener("install", (e) => {
 });
 sw.addEventListener("activate", (e) => e.waitUntil(sw.clients.claim()));
 
-// The Push API's own message (edge/src/push.ts); an open chat reads now. Every push shows one.
+// The Push API's own message (sent through notify, ADR 0082); an open chat reads now. Every push
+// shows one.
 sw.addEventListener("push", (e) => {
   /** @type {any} */
   let n = {};

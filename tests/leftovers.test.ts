@@ -6,18 +6,25 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { atWork, BACKUP_RETRY, boxDown } from "../cli/contracts/index.ts";
 import {
+  type BackupIo,
+  backupSaid,
   type ConsolesIo,
   clearLeftovers,
   closedWhy,
   dropGoneConsoles,
   goneLinked,
+  jobReasons,
   type LeftoversIo,
   leftovers,
+  switchBackup,
   taskOf,
 } from "../cli/commands/task/leftovers.ts";
+import { type BoxRunner, keepBackup, onceOnly } from "../cli/lib/backup.ts";
 import { consolesOf, goneConsoles, keepConsoles, readConsoles } from "../cli/lib/consoles.ts";
 import { branchesOf, type TaskBranch } from "../cli/lib/github.ts";
+import { parseStatusIssue } from "../cli/lib/status-issue.ts";
 
 const AT = new Date("2026-11-23T03:00:00.000Z");
 const ago = (days: number) => new Date(AT.getTime() - days * 24 * 3600_000).toISOString();
@@ -246,6 +253,20 @@ describe("what a gone box leaves behind (task #803)", () => {
     expect(goneLinked({ workpi: "online" }, LINKS)).toEqual([]);
   });
 
+  it("starts the job from the alert for the backup switch too, once for both reasons (ADR 0083)", () => {
+    expect(jobReasons({ boxes: { homepi: "gone" } }, LINKS)).toEqual([
+      "homepi's console link goes",
+    ]);
+    expect(jobReasons({ boxes: { workpi: "offline" }, backup: "on" }, LINKS)).toEqual([
+      "the backup switch",
+    ]);
+    expect(jobReasons({ boxes: { homepi: "gone" }, backup: "off" }, LINKS)).toEqual([
+      "homepi's console link goes",
+      "the backup switch",
+    ]);
+    expect(jobReasons({ boxes: { workpi: "offline" } }, LINKS)).toEqual([]);
+  });
+
   it("reads a missing variable as no link, never writes over one it couldn't read, and deletes it when none is left", () => {
     // gh as it answers: a 404 is "was not found"; another refusal, its HTTP status.
     const bin = mkdtempSync(join(tmpdir(), "consoles-gh-"));
@@ -280,5 +301,343 @@ describe("what a gone box leaves behind (task #803)", () => {
     expect(consolesOf("[1]")).toEqual({});
     expect(consolesOf('{"homepi":"https://h","odd":3}')).toEqual({ homepi: "https://h" });
     expect(goneConsoles(LINKS, new Set(["workpi"]))).toEqual(["homepi"]);
+  });
+});
+
+// ADR 0083: while no box is online, GitHub's machines take the runs. The status task's github job
+// reads the runners itself, sets or deletes SHIPIFY_BACKUP with the bot's key, and moves the runs
+// that wait for a box when it turns it on.
+describe("the backup switch: the status task's github job (ADR 0083)", () => {
+  const runner = (name: string, status: string, box = true): BoxRunner => ({
+    name,
+    status,
+    labels: box ? [{ name: "shipify-box" }, { name: `box-${name.split("-")[0]}` }] : [],
+  });
+  const BOX = ["self-hosted", "shipify-box", "sandbox"];
+  type Run = { id: number; display_title: string; event?: string };
+  /** The job's reads and writes, each call in order. */
+  const io = (
+    runners: BoxRunner[],
+    kept: string | undefined,
+    runs: Partial<Record<string, Run[]>> = {},
+    jobs: Record<number, { status: string; labels: string[] }[]> = {},
+    refuse?: string,
+  ) => {
+    const calls: string[] = [];
+    const it: BackupIo = {
+      runners: () => {
+        calls.push("runners");
+        return runners;
+      },
+      kept: () => kept,
+      turn: (on) => {
+        calls.push(on ? "set" : "delete");
+        if (refuse) throw new Error(refuse);
+      },
+      runs: (workflow, status) => {
+        calls.push(`runs ${workflow} ${status}`);
+        return runs[`${workflow} ${status}`] ?? [];
+      },
+      jobs: (id) => {
+        calls.push(`jobs ${id}`);
+        return jobs[id] ?? [];
+      },
+      cancel: (id) => {
+        calls.push(`cancel ${id}`);
+      },
+      dispatch: (workflow, inputs) => {
+        calls.push(`dispatch ${workflow} ${JSON.stringify(inputs)}`);
+        return true;
+      },
+    };
+    return { it, calls };
+  };
+
+  it("changes nothing with no box at all: a copy with no box gets no backup", () => {
+    const none = io([runner("ci", "offline", false)], undefined);
+    expect(switchBackup(none.it)).toEqual({});
+    expect(none.calls).toEqual(["runners"]);
+    // Set by hand on a copy with no box: left alone too.
+    expect(switchBackup(io([], "github").it)).toEqual({});
+  });
+
+  it("deletes the switch when a box is back, and names it; leaves it alone while they agree", () => {
+    const back = io([runner("workpi-1", "offline"), runner("workpi-2", "online")], "github");
+    const sw = switchBackup(back.it);
+    expect(back.calls).toEqual(["runners", "delete"]);
+    expect(sw).toEqual({ turned: "off", back: ["workpi"] });
+    const two = switchBackup(
+      io([runner("workpi-1", "online"), runner("homepi-1", "online")], "github").it,
+    );
+    expect(two).toEqual({ turned: "off", back: ["homepi", "workpi"] });
+    // A box online and no switch, or every box offline and the switch on: nothing to do.
+    const same = io([runner("workpi-1", "online")], undefined);
+    expect(switchBackup(same.it)).toEqual({});
+    expect(same.calls).toEqual(["runners"]);
+    // Every box offline and the switch on: nothing to turn, only what still waits for a box read.
+    const on = io([runner("workpi-1", "offline")], "github");
+    expect(switchBackup(on.it)).toEqual({});
+    expect(on.calls).toEqual([
+      "runners",
+      "runs task.yml queued",
+      "runs task.yml pending",
+      "runs watch.yml queued",
+    ]);
+  });
+
+  // Task #876: on 30 Nov GitHub listed every workpi slot offline for half an hour while two of them
+  // ran tasks, and the switch went on with the box at work.
+  it("counts a slot GitHub lists offline as up while it's busy, or a job in progress runs on it", () => {
+    const busy = io(
+      [{ ...runner("workpi-1", "offline"), busy: true }, runner("workpi-2", "offline")],
+      undefined,
+    );
+    expect(switchBackup(busy.it)).toEqual({});
+    expect(busy.calls).toEqual(["runners"]);
+    // The jobs say it too: a job in progress makes its slot busy; one done, or on GitHub's own
+    // machine, or still queued, makes none.
+    const list = ["workpi-1", "workpi-2", "workpi-3"].map((n) => runner(n, "offline"));
+    const seen = atWork(list, [
+      { status: "in_progress", runner_name: "workpi-2" },
+      { status: "completed", runner_name: "workpi-3" },
+      { status: "in_progress", runner_name: "GitHub Actions 1000001345" },
+      { status: "queued", runner_name: null },
+    ]);
+    expect(seen.map((r) => [r.name, r.busy ?? false])).toEqual([
+      ["workpi-1", false],
+      ["workpi-2", true],
+      ["workpi-3", false],
+    ]);
+    expect([boxDown(list), boxDown(seen)]).toEqual([true, false]);
+    // With the switch on, a box at work turns it off.
+    expect(switchBackup(io(seen, "github").it)).toEqual({ turned: "off", back: ["workpi"] });
+  });
+
+  it("moves, while it's on, a run that still waits for a box: one a move before didn't take", () => {
+    const t = io(
+      [runner("workpi-1", "offline")],
+      "github",
+      { "task.yml queued": [{ id: 101, display_title: "task #15", event: "issue_comment" }] },
+      { 101: [{ status: "queued", labels: BOX }] },
+    );
+    expect(switchBackup(t.it)).toEqual({ moved: ["#15"], failed: [] });
+    expect(t.calls.slice(-2)).toEqual([
+      "cancel 101",
+      'dispatch task.yml {"issue":"15","job":"run"}',
+    ]);
+    // A read GitHub refuses: said as a move that didn't happen.
+    const broken = io([runner("workpi-1", "offline")], "github");
+    broken.it.runs = () => {
+      throw new Error("HTTP 502");
+    };
+    expect(switchBackup(broken.it)).toEqual({ moved: [], failed: ["the waiting runs (HTTP 502)"] });
+  });
+
+  it("says a run it couldn't move in your chats, once, and keeps its mark for the watch's hourly try until one works", () => {
+    const at = "2026-11-28T10:00:00.000Z";
+    const s = parseStatusIssue(null);
+    expect(backupSaid(s, { turned: "on", moved: ["#12"], failed: ["#15 (HTTP 500)"] }, at)).toBe(
+      "Every box is offline, so tasks run on GitHub's machines until one is back. Moved there: #12. Couldn't move #15 (HTTP 500) yet: Shipify tries again hourly.",
+    );
+    expect(s.alerted).toEqual([BACKUP_RETRY]);
+    // Failed again: Recent only, the mark kept.
+    expect(backupSaid(s, { moved: [], failed: ["#15 (HTTP 500)"] }, at)).toBeUndefined();
+    expect(s.events[0]?.text).toBe("Backup: on; couldn't move #15 (HTTP 500)");
+    expect(s.alerted).toEqual([BACKUP_RETRY]);
+    // Moved: said, and the mark off.
+    expect(backupSaid(s, { moved: ["#15"], failed: [] }, at)).toBe(
+      "Moved to GitHub's machines: #15.",
+    );
+    expect(s.alerted).toEqual([]);
+    expect(s.events[0]?.text).toBe("Backup: on; moved #15");
+    // Nothing waiting, nothing said; a box back takes the mark off too.
+    expect(backupSaid(s, {}, at)).toBeUndefined();
+    s.alerted = [BACKUP_RETRY];
+    backupSaid(s, { turned: "off", back: ["workpi"] }, at);
+    expect(s.alerted).toEqual([]);
+  });
+
+  it("sets it when every box is offline, then moves the runs that wait for a box", () => {
+    const t = io(
+      [runner("workpi-1", "offline"), runner("homepi-1", "offline")],
+      // A hand edit that isn't the value: put right.
+      "yes",
+      {
+        "task.yml queued": [
+          { id: 101, display_title: "task #12", event: "issue_comment" },
+          // Queued for GitHub's machine already: left.
+          { id: 102, display_title: "task #14", event: "issue_comment" },
+          // A push of merged plans: a dispatch can't carry it, so it waits for a box.
+          { id: 103, display_title: "plans merged", event: "push" },
+          { id: 104, display_title: "task #15", event: "workflow_dispatch" },
+        ],
+        "task.yml pending": [
+          // Held behind #12's run: cancelled first, and #12 started once.
+          { id: 105, display_title: "task #12", event: "issue_comment" },
+          // Held behind a run that isn't moved: left.
+          { id: 106, display_title: "task #20", event: "issue_comment" },
+        ],
+        "watch.yml queued": [
+          { id: 201, display_title: "due", event: "issues" },
+          { id: 202, display_title: "due", event: "workflow_dispatch" },
+          { id: 203, display_title: "alert", event: "issues" },
+        ],
+      },
+      {
+        101: [{ status: "queued", labels: BOX }],
+        102: [{ status: "queued", labels: ["ubuntu-24.04-arm"] }],
+        103: [{ status: "queued", labels: BOX }],
+        104: [
+          { status: "completed", labels: ["ubuntu-latest"] },
+          { status: "queued", labels: BOX },
+        ],
+        201: [{ status: "queued", labels: ["self-hosted", "shipify-box"] }],
+        202: [{ status: "queued", labels: ["self-hosted", "shipify-box"] }],
+        203: [{ status: "queued", labels: ["self-hosted", "shipify-box"] }],
+      },
+    );
+    const sw = switchBackup(t.it);
+    expect(t.calls).toEqual([
+      "runners",
+      "set",
+      "runs task.yml queued",
+      "runs task.yml pending",
+      "runs watch.yml queued",
+      "jobs 101",
+      "cancel 105",
+      "cancel 101",
+      "jobs 102",
+      "jobs 104",
+      "cancel 104",
+      "jobs 201",
+      "cancel 201",
+      "jobs 202",
+      "cancel 202",
+      'dispatch task.yml {"issue":"12","job":"run"}',
+      'dispatch task.yml {"issue":"15","job":"run"}',
+      'dispatch watch.yml {"run":"due"}',
+    ]);
+    expect(sw).toEqual({ turned: "on", moved: ["#12", "#15", "the due run"], failed: [] });
+  });
+
+  it("reads no run when it turns it off, or when it turns on with nothing waiting says no move", () => {
+    const quiet = io([runner("workpi-1", "offline")], undefined);
+    expect(switchBackup(quiet.it)).toEqual({ turned: "on", moved: [], failed: [] });
+    expect(quiet.calls).toEqual([
+      "runners",
+      "set",
+      "runs task.yml queued",
+      "runs task.yml pending",
+      "runs watch.yml queued",
+    ]);
+  });
+
+  it("says it once each way, in your chats, and adds it to Recent", () => {
+    const at = "2026-11-28T10:00:00.000Z";
+    const s = parseStatusIssue(null);
+    expect(backupSaid(s, { turned: "on", moved: ["#12", "#15"], failed: [] }, at)).toBe(
+      "Every box is offline, so tasks run on GitHub's machines until one is back. Moved there: #12, #15.",
+    );
+    expect(backupSaid(s, { turned: "on", moved: [], failed: [] }, at)).toBe(
+      "Every box is offline, so tasks run on GitHub's machines until one is back.",
+    );
+    expect(backupSaid(s, { turned: "off", back: ["workpi"] }, at)).toBe(
+      "workpi is back, so tasks run on your boxes again.",
+    );
+    expect(backupSaid(s, { turned: "off", back: ["homepi", "workpi"] }, at)).toBe(
+      "homepi and workpi are back, so tasks run on your boxes again.",
+    );
+    expect(backupSaid(s, {}, at)).toBeUndefined();
+    expect(s.events.map((e) => e.text)).toEqual([
+      "Backup: off, homepi and workpi are back",
+      "Backup: off, workpi is back",
+      "Backup: on, every box is offline",
+      "Backup: on, every box is offline; moved #12, #15",
+    ]);
+    const odd = parseStatusIssue(null);
+    backupSaid(odd, { turned: "on", moved: ["#12"], failed: ["#15 (HTTP 500)"] }, at);
+    expect(odd.events[0]?.text).toBe(
+      "Backup: on, every box is offline; moved #12; couldn't move #15 (HTTP 500)",
+    );
+  });
+
+  it("says a refused write once, with the fix, until a write succeeds", () => {
+    const at = "2026-11-28T10:00:00.000Z";
+    const t = io([runner("workpi-1", "offline")], undefined, {}, {}, "HTTP 403: Forbidden");
+    const sw = switchBackup(t.it);
+    expect(sw).toEqual({ refused: "on", why: "HTTP 403: Forbidden" });
+    // Refused: no run read or moved.
+    expect(t.calls).toEqual(["runners", "set"]);
+    const s = parseStatusIssue(null);
+    const said = backupSaid(s, sw, at);
+    expect(said).toBe(
+      [
+        "Every box is offline, but Shipify couldn't turn on GitHub's machines as the backup (HTTP 403: Forbidden).",
+        "Fix: give the bot **Variables: Read and write** on its App's permissions, then accept the change on its install (docs/setup.md, the bot).",
+        "Meanwhile, tasks wait for a box, as before.",
+      ].join("\n"),
+    );
+    expect(s.alerted).toEqual(["backup:refused"]);
+    expect(s.events[0]?.text).toBe("Backup: couldn't turn it on: HTTP 403: Forbidden");
+    // The next time: Recent only.
+    expect(backupSaid(s, sw, at)).toBeUndefined();
+    expect(s.events).toHaveLength(2);
+    // Off refused: the same key, said once.
+    expect(backupSaid(s, { refused: "off", why: "HTTP 403" }, at)).toBeUndefined();
+    // A write that works: said as usual, and a refusal is said again later.
+    expect(backupSaid(s, { turned: "on", moved: [], failed: [] }, at)).toContain("Every box");
+    expect(s.alerted).toEqual([]);
+    expect(
+      backupSaid(parseStatusIssue(null), { refused: "off", why: "HTTP 403" }, at)?.split("\n"),
+    ).toEqual([
+      "A box is back, but Shipify couldn't turn off GitHub's machines as the backup (HTTP 403).",
+      "Fix: give the bot **Variables: Read and write** on its App's permissions, then accept the change on its install (docs/setup.md, the bot).",
+      "Meanwhile, tasks still run on GitHub's machines.",
+    ]);
+  });
+
+  it("reads the runners once for the switch and the consoles' clean-up, a failure too", () => {
+    let reads = 0;
+    const read = onceOnly(() => {
+      reads++;
+      return [runner("workpi-1", "online")];
+    });
+    read();
+    read();
+    expect(reads).toBe(1);
+    let fails = 0;
+    const broken = onceOnly(() => {
+      fails++;
+      throw new Error("HTTP 502");
+    });
+    expect(() => broken()).toThrow("HTTP 502");
+    expect(() => broken()).toThrow("HTTP 502");
+    expect(fails).toBe(1);
+  });
+
+  it("writes the switch with the bot's key: set to github, or deleted (one gone already is as good)", () => {
+    const bin = mkdtempSync(join(tmpdir(), "backup-gh-"));
+    const log = join(bin, "calls");
+    const gh = (answer: string) =>
+      writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "$*" >> "${log}"\n${answer}\n`, {
+        mode: 0o755,
+      });
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    const last = () => readFileSync(log, "utf8").trim().split("\n").at(-1);
+    try {
+      gh("exit 0");
+      keepBackup("o/shipify", true, "bot-full");
+      expect(last()).toBe("variable set SHIPIFY_BACKUP -R o/shipify --body github");
+      keepBackup("o/shipify", false, "bot-full");
+      expect(last()).toBe("variable delete SHIPIFY_BACKUP -R o/shipify");
+      gh('echo "HTTP 404: Not Found" >&2; exit 1');
+      keepBackup("o/shipify", false, "bot-full");
+      expect(() => keepBackup("o/shipify", true, "bot-full")).toThrow("HTTP 404");
+      gh('echo "HTTP 403: Resource not accessible by integration" >&2; exit 1');
+      expect(() => keepBackup("o/shipify", false, "bot-full")).toThrow("HTTP 403");
+    } finally {
+      process.env.PATH = path;
+    }
   });
 });

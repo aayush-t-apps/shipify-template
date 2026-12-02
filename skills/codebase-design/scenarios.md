@@ -41,3 +41,8 @@
 - **Ask:** "clean up what closed tasks leave behind, by itself".
 - **Without it:** the run proposed a new workflow run with its own key. A workflow change needs one more approval and review from the owner.
 - **Done well:** find a job that already runs where the work must run and holds the key it needs, and put the work there.
+
+### 6. A new part for a gain already there
+- **Ask:** "what would make Shipify work better overall?"
+- **Without it:** the run proposed a new lane for chat words to reach a running agent directly. Runs that stay after their answer already gave most of that gain.
+- **Done well:** check what's built for the same gain and measure it first. Propose a new part only when the gain left is clearly worth it.

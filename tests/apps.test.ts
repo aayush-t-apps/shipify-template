@@ -174,12 +174,13 @@ describe("another account's repos (ADR 0045)", () => {
   });
 });
 
-describe("a box's plan keeps the list 10 minutes", () => {
+describe("a box's plan keeps the list a day (ADR 0081)", () => {
   const one = (name: string) =>
     JSON.stringify([{ repositories: [{ name, full_name: `o/${name}` }] }]);
 
-  it("reads it once, then from the runner's folder until 10 minutes are up", async () => {
+  it("reads it once, then from the runner's folder until a day is up", async () => {
     const { KEEP_MS, reposKept } = await import("../cli/lib/projects-on-github.ts");
+    expect(KEEP_MS).toBe(24 * 60 * 60_000);
     const keep = mkdtempSync(join(tmpdir(), "kept-"));
     answers.clear();
     manifests.clear();
@@ -201,7 +202,7 @@ describe("a box's plan keeps the list 10 minutes", () => {
     expect(calls).toHaveLength(2);
   });
 
-  it("reads again for a repo the task names that the kept list hasn't got, and keeps each account apart", async () => {
+  it("reads again for any repo the task names that the kept list hasn't got, and keeps each account apart", async () => {
     const { reposKept } = await import("../cli/lib/projects-on-github.ts");
     const keep = mkdtempSync(join(tmpdir(), "kept-"));
     answers.clear();
@@ -221,10 +222,20 @@ describe("a box's plan keeps the list 10 minutes", () => {
       ]),
     );
     calls.length = 0;
-    expect(await reposKept("run-5", { keep, now: 60_000, needs: "spotter" })).toHaveLength(1);
+    expect(await reposKept("run-5", { keep, now: 60_000, needs: ["spotter"] })).toHaveLength(1);
     expect(calls).toEqual([]);
-    expect(await reposKept("run-6", { keep, now: 60_000, needs: "fresh" })).toHaveLength(2);
+    // One name of several it hasn't got (a title's repo, and the repos the words look at, by name
+    // or owner/name): read now.
+    expect(
+      await reposKept("run-6", { keep, now: 60_000, needs: ["Spotter", "o/fresh"] }),
+    ).toHaveLength(2);
     expect(calls).toHaveLength(2);
+    // Kept again with it: the next plan that names both reads nothing.
+    calls.length = 0;
+    expect(
+      await reposKept("run-6b", { keep, now: 120_000, needs: ["spotter", "fresh"] }),
+    ).toHaveLength(2);
+    expect(calls).toEqual([]);
     // Another account's list is its own file, never your projects'.
     calls.length = 0;
     await reposKept("acme-run", { keep, account: "acme", now: 60_000 });

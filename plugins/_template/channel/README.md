@@ -7,9 +7,11 @@ if it can, fetch this file (`file`) and how are you (`health`). Its contract:
 [docs/channels.md](../../../docs/channels.md#adding-another-channel).
 
 1. **The adapter:** copy `adapter.ts` here to `edge/src/channels/<id>.ts`. It imports only
-   `./channel.ts`, `../env.ts`, `../push.ts` (Web Push, for a chat read in place) and
+   `./channel.ts`, `../env.ts`, `../store.ts` (the file store, for a chat read in place) and
    `cli/contracts/` (`tests/architecture.test.ts` checks it). Its
-   secrets are named in `needs`, and its chats' shape in `chatId`.
+   secrets are named in `needs`, and its chats' shape in `chatId`. A chat read in place tells
+   your devices a reply came through notify (ADR 0082): `notifyOf(env)` in `../env.ts` gives its
+   calls (`send(chat, alert)`), and notify does Web Push itself, so the adapter has no push code.
 2. **One line** in `edge/src/channels/index.ts`: `{ telegram, <id> }`. Its route is
    `POST /door/<id>`.
 3. **Its fixtures:** copy `fixtures.ts` here to `tests/edge/channels/<id>.ts` (webhooks as the

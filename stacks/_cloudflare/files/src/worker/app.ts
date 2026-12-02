@@ -1,6 +1,9 @@
 // App-owned: add this app's routes here. Platform behaviour (/health, logging, request ids,
 // /.well-known/shipify.json, asset fallback) comes from src/shared/platform.ts.
 import { createApp, type PlatformEnv } from "../shared/platform";
+// #if OPTION_NOTIFY
+import type { NotifyPage } from "./notify";
+// #endif
 // #if OPTION_DO
 import type { Counter } from "./objects";
 // #endif
@@ -26,6 +29,10 @@ export interface Env extends PlatformEnv {
   // #if OPTION_DO
   /** Durable Objects of the class Counter, one per name (src/worker/objects/). */
   COUNTER: DurableObjectNamespace<Counter>;
+  // #endif
+  // #if OPTION_NOTIFY
+  /** Shipify's notify, by its way in for pages: the stack's /api/notify/ calls it (AGENTS.md). */
+  NOTIFY: NotifyPage;
   // #endif
   // #if OPTIONS
 }

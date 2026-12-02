@@ -2,13 +2,15 @@
 // become a task or a comment, written once by the door App; what needs no run is answered at once,
 // writing nothing; #n that can't take them is refused at once.
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { PIN_MARK, readFrom, withoutLine } from "../../cli/contracts/index.ts";
+import { PIN_MARK, readFindings, readFrom, withoutLine } from "../../cli/contracts/index.ts";
 import { handle } from "../../edge/src/app.ts";
+import { keepBackupAsked } from "../../edge/src/alerts.ts";
 import { clearCaches } from "../../edge/src/cache.ts";
 import { moveToProject, newChatIn } from "../../edge/src/capture.ts";
 import type { Channel, Message } from "../../edge/src/channels/channel.ts";
 import { doorIn } from "../../edge/src/door-in.ts";
 import { github } from "../../edge/src/github.ts";
+import { tick } from "../../edge/src/watch.ts";
 import { APP_ID, CHAT, DOOR, envFor, type Keys, keys, world } from "./fake.ts";
 
 let k: Keys;
@@ -300,6 +302,162 @@ describe("writing your words as the door App", () => {
     expect(await said(await post(f, update({ text: "hi there" })))).toBe(
       "Got it · #1 · Auto (Sonnet · Medium)\nNo box is online: it runs when one is back.",
     );
+  });
+});
+
+// ADR 0083, task #868: your words wait and every box is offline, so the door asks for GitHub's
+// machines at once, not after the watch's next look and its 4-minute confirmation.
+describe("the backup, when your words find no box online", () => {
+  const offline = (f: ReturnType<typeof world>) => {
+    f.w.runners[0] = { ...f.w.runners[0], status: "offline" } as never;
+  };
+  const statusTask = (f: ReturnType<typeof world>, alerted: string[] = []) =>
+    f.issue({
+      title: "Shipify status",
+      labels: ["shipify-status"],
+      body: `<!-- shipify-status ${JSON.stringify({ v: 2, watch: {}, boxes: { pi: {} }, alerted })} -->`,
+    });
+
+  it("rings the switch at once, says it, and rings once for words that come together", async () => {
+    const f = world(k);
+    const s = statusTask(f);
+    offline(f);
+    expect(await said(await post(f, update({ text: "hi there" })))).toBe(
+      "Got it · #2 · Auto (Sonnet · Medium)\nNo box is online, so Shipify is turning on GitHub's machines as the backup: it starts there in a minute or two.",
+    );
+    const asked = f.w.comments.filter((c) => c.issue === s.number);
+    expect(asked).toHaveLength(1);
+    expect(readFindings(asked[0]?.body)).toEqual({
+      v: 1,
+      boxes: {},
+      apps: {},
+      channels: {},
+      notes: [],
+      backup: "on",
+    });
+    // On GitHub's machines: no box is online to run the alert.
+    expect(s.labels).toContain("watch:alert-github");
+    // More words a moment later: said the same, and nothing rung again.
+    s.labels = ["shipify-status"];
+    f.later(60_000);
+    expect(await said(await post(f, update({ text: `#${s.number + 1} and this` })))).toContain(
+      "turning on GitHub's machines",
+    );
+    expect(f.w.comments.filter((c) => c.issue === s.number)).toHaveLength(1);
+    expect(s.labels).toEqual(["shipify-status"]);
+  });
+
+  it("asks again a minute on when GitHub didn't take its ring", async () => {
+    const f = world(k);
+    const s = statusTask(f);
+    offline(f);
+    f.w.commentsFail = 500;
+    expect(await said(await post(f, update({ text: "hi there" })))).toBe(
+      "Got it · #2 · Auto (Sonnet · Medium)\nNo box is online: it runs when one is back.",
+    );
+    expect(s.labels).toEqual(["shipify-status"]);
+    f.w.commentsFail = undefined;
+    // Not at once: the list's looks, 10 s apart, don't write a comment each.
+    expect(await said(await post(f, update({ text: "#2 and this" })))).toContain(
+      "No box is online: it runs when one is back.",
+    );
+    expect(f.w.comments.filter((c) => c.issue === s.number)).toEqual([]);
+    f.later(60_000);
+    expect(await said(await post(f, update({ text: "#2 and more" })))).toContain(
+      "turning on GitHub's machines",
+    );
+    expect(s.labels).toContain("watch:alert-github");
+  });
+
+  it("rings nothing again after the watch asked for it, and at once again after a box was back (ADR 0084)", async () => {
+    const f = world(k);
+    const s = statusTask(f);
+    offline(f);
+    // The watch's look finds every box offline, and asks for the switch itself.
+    expect((await tick(envFor(k), f.deps)).findings?.backup).toBe("on");
+    const rung = f.w.comments.filter((c) => c.issue === s.number).length;
+    expect(s.labels).toContain("watch:alert-github");
+    // Your words 40 s on, before the edge reads the switch on: no second ring.
+    s.labels = ["shipify-status"];
+    f.later(40_000);
+    expect(await said(await post(f, update({ text: "hi there" })))).toContain(
+      "turning on GitHub's machines",
+    );
+    expect(f.w.comments.filter((c) => c.issue === s.number)).toHaveLength(rung);
+    expect(s.labels).toEqual(["shipify-status"]);
+    // A box back: the watch asks for it off, and forgets the ask.
+    const back = world(k);
+    const b = back.issue({
+      title: "Shipify status",
+      labels: ["shipify-status"],
+      body: `<!-- shipify-status ${JSON.stringify({ v: 2, watch: {}, boxes: { pi: { offline: new Date(back.w.at - 3_600_000).toISOString() } }, alerted: [] })} -->`,
+    });
+    back.w.variables.SHIPIFY_BACKUP = "github";
+    // Asked for a moment ago (your words, or the watch's last look).
+    await keepBackupAsked(github(envFor(k), back.deps), "on", back.w.at);
+    expect((await tick(envFor(k), back.deps)).findings?.backup).toBe("off");
+    // Offline again two minutes later, the switch off: your words ring it at once.
+    b.labels = ["shipify-status"];
+    delete back.w.variables.SHIPIFY_BACKUP;
+    offline(back);
+    back.later(2 * 60_000);
+    const before = back.w.comments.filter((c) => c.issue === b.number).length;
+    expect(await said(await post(back, update({ text: "hi there" })))).toContain(
+      "turning on GitHub's machines",
+    );
+    expect(back.w.comments.filter((c) => c.issue === b.number)).toHaveLength(before + 1);
+    expect(b.labels).toContain("watch:alert-github");
+  });
+
+  it("says the run goes to GitHub's machine while the backup is on, and rings nothing", async () => {
+    const f = world(k);
+    const s = statusTask(f);
+    offline(f);
+    f.w.variables.SHIPIFY_BACKUP = "github";
+    expect(await said(await post(f, update({ text: "hi there" })))).toBe(
+      "Got it · #2 · Auto (Sonnet · Medium)\nNo box is online, so it runs on GitHub's machine (the backup).",
+    );
+    expect(f.w.comments.filter((c) => c.issue === s.number)).toEqual([]);
+  });
+
+  // Task #876: GitHub listed every slot offline while they took and ran jobs.
+  it("rings nothing while GitHub lists the box offline but a job in progress runs on it", async () => {
+    const f = world(k);
+    const s = statusTask(f);
+    offline(f);
+    f.w.runs["task.yml"] = [
+      {
+        id: 7,
+        status: "in_progress",
+        conclusion: null,
+        display_title: "task #1",
+        created_at: new Date(f.w.at - 60_000).toISOString(),
+        runner: "pi-1",
+      },
+    ];
+    expect(await said(await post(f, update({ text: "hi there" })))).toBe(
+      "Got it · #2 · Auto (Sonnet · Medium)",
+    );
+    expect(f.w.comments.filter((c) => c.issue === s.number)).toEqual([]);
+    expect(s.labels).toEqual(["shipify-status"]);
+  });
+
+  it("rings nothing while a box is online, or after GitHub refused the switch", async () => {
+    const up = world(k);
+    const s = statusTask(up);
+    expect(await said(await post(up, update({ text: "hi there" })))).toBe(
+      "Got it · #2 · Auto (Sonnet · Medium)",
+    );
+    expect(up.w.comments.filter((c) => c.issue === s.number)).toEqual([]);
+    // The bot can't write variables: the github job said so once, and the watch asks hourly.
+    const refused = world(k);
+    const r = statusTask(refused, ["backup:refused"]);
+    offline(refused);
+    expect(await said(await post(refused, update({ text: "hi there" })))).toBe(
+      "Got it · #2 · Auto (Sonnet · Medium)\nNo box is online: it runs when one is back.",
+    );
+    expect(refused.w.comments.filter((c) => c.issue === r.number)).toEqual([]);
+    expect(r.labels).toEqual(["shipify-status"]);
   });
 });
 
@@ -663,6 +821,20 @@ describe("answered at once, writing nothing", () => {
       ].join("\n"),
     );
     expect(f.w.comments).toEqual([]);
+  });
+
+  it("/ping says the backup is on while GitHub's machines take the tasks (ADR 0083)", async () => {
+    const f = world(k);
+    f.w.variables.SHIPIFY_BACKUP = "github";
+    f.w.runners[0] = { ...f.w.runners[0], status: "offline" } as never;
+    expect(await said(await post(f, update({ text: "/ping" })))).toBe(
+      [
+        "pi is offline",
+        "Backup on: GitHub's machines take tasks until a box is back.",
+        "pi: offline",
+        "The watch: no due run yet",
+      ].join("\n"),
+    );
   });
 
   it("pins the status on `/ping pin`, with no sound and no answer beside it, writing nothing", async () => {

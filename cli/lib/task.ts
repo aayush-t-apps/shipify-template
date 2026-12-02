@@ -376,6 +376,8 @@ export const TaskState = z.object({
         .optional(),
       /** A split a run proposed (ADR 0066): its parts open only after your yes. */
       split: z.array(SplitEntry).optional(),
+      /** That split is joined (ADR 0085): its parts start at once, and one result follows. */
+      join: z.literal(true).optional(),
       /** A run's workflow change, held (ADR 0075): pushed only after your yes. */
       workflow: HeldList.optional(),
       /** A task first (ADR 0075): opened and started only after your yes. */
@@ -415,6 +417,9 @@ export const TaskState = z.object({
   /** The run working on it now, by its id: written first by its plan step, cleared when it ends.
    * The watch (contracts/watch.ts) starts the task again when that run ended without finishing. */
   working: z.number().int().positive().optional().catch(undefined),
+  /** The same id when that run is the watch's start once more of one that ended before it finished
+   * (task #853): if it ends early too, the task is Stopped, never started again. */
+  again: z.number().int().positive().optional().catch(undefined),
   /** The newest comment read (seen) and when it was written: the watch's cursor. */
   cursor: z.object({ id: z.number(), at: z.string() }).optional(),
   /** The task's body as last read: an edit counts as new. */
@@ -436,6 +441,11 @@ export const TaskState = z.object({
   waits: z.array(z.number().int().positive()).max(20).optional(),
   /** The separate work your yes opened from it (ADR 0080), by number: its report names each. */
   separate: z.array(z.number().int().positive()).max(50).optional(),
+  /**
+   * Its split is joined (ADR 0085): `waits` while its parts run, `ran` once the last close started
+   * the join here, so a second close starts no other.
+   */
+  join: z.enum(["waits", "ran"]).optional(),
   /**
    * The last list a close dropped while it waited for your `yes` or `no` (a merge's close, or your
    * `close`): when it lapsed and what it held, so the weekly digest names it once (task #786).

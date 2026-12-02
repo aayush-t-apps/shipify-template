@@ -17,6 +17,7 @@ import { accessTokenOk } from "./access.ts";
 import type { Deps, Env } from "./env.ts";
 import { GITHUB_NEEDS, logOf, missing } from "./env.ts";
 import { DoorKeyRefused, type GitHub, github } from "./github.ts";
+import { BACKUP_ON_LINE } from "./guide.ts";
 import {
   notebookPages,
   runners,
@@ -115,6 +116,8 @@ interface View {
   needs: { number: number; title: string; url: string }[];
   pages: Awaited<ReturnType<typeof notebookPages>>;
   keyDates: Record<string, string>;
+  /** SHIPIFY_BACKUP is on: GitHub's machines take the tasks (ADR 0083). */
+  backup?: boolean;
 }
 
 async function gather(gh: GitHub, s: Settings, env: Env, deps: Deps): Promise<View> {
@@ -146,6 +149,7 @@ async function gather(gh: GitHub, s: Settings, env: Env, deps: Deps): Promise<Vi
       .map((i) => ({ number: i.number, title: i.title, url: i.html_url })),
     pages,
     keyDates: s.keyDates,
+    backup: s.backup,
   };
 }
 
@@ -211,13 +215,13 @@ export function render(v: View, now: number): string {
     }),
     "No apps yet.",
   );
-  const boxRows = rows(
+  const boxRows = `${rows(
     v.boxes.map(
       (b) =>
         `<strong>${esc(b.name)}</strong> ${b.online ? mark("ok", "online") : mark("bad", "offline")} <span class="aside">${plural(b.slots, "slot")}, ${b.busy} busy</span>`,
     ),
     "No box yet: tasks wait for one.",
-  );
+  )}${v.backup ? `<p class="quiet">${esc(BACKUP_ON_LINE)}</p>` : ""}`;
   const coming = rows(
     (rec?.upcoming ?? [])
       .slice()

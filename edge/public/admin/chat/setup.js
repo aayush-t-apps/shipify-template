@@ -221,9 +221,16 @@ const lately = (W) =>
 const daysTo = (d) => Math.ceil(-A.secs(d) / 86400);
 const now = (d) => {
   const o = A.out();
+  // Who takes an offline box's tasks: your other boxes, or GitHub's machines (ADR 0083).
+  const instead = d.boxes.some((b) => b.online)
+    ? "your other boxes take its tasks"
+    : {
+        on: "GitHub's machines take tasks until a box is back",
+        asked: "Shipify is switching tasks to GitHub's machines",
+      }[d.backup] || "tasks wait for a box";
   const bad = [
     d.door.closed && "The door is closed: nothing comes in or goes out",
-    ...d.boxes.filter((b) => !b.online).map((b) => `${b.name} is offline: tasks wait for it`),
+    ...d.boxes.filter((b) => !b.online).map((b) => `${b.name} is offline: ${instead}`),
     ...d.apps.filter((a) => a.failing && !a.paused).map((a) => `${a.id} is failing`),
     ...d.boxes.flatMap((b) => b.look.map((l) => `${b.name}: ${l}`)),
   ].filter(Boolean);

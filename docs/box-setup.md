@@ -62,7 +62,9 @@ holds the tools' look keys so no agent does; setup 17: Ubuntu 26.04's sandbox ch
 updates with GitHub's new tokens, and a box that looks after itself; setup 18: Node 26, and pnpm
 from npm with corepack's links gone; setup 19: the runner's own cache of actions, for a faster
 "Set up job"; setup 20: a box on Ubuntu 26.04 starts with one network, none in its initrd; setup
-21: the restart an update asks for waits until no slot runs a task). Run it
+21: the restart an update asks for waits until no slot runs a task; setup 22: a slot whose runner
+stopped hearing from GitHub starts again; setup 23: a memory kill stops one process, never its
+slot). Run it
 while no task runs: `box add` refuses while a
 slot is busy. A new disk or a fresh OS: [A new disk (an SSD), or a fresh OS](#a-new-disk-an-ssd-or-a-fresh-os).
 
@@ -184,7 +186,10 @@ shares a laptop between its apps.
   given back at once when a program asks.
 - **When memory runs short:** with swap, Linux moves what's idle out of the way and things slow
   down; with none, it kills a program, and a test fails. zram is swap kept in memory, compressed
-  to about a third, so it's fast and never wears out a USB stick or SD card.
+  to about a third, so it's fast and never wears out a USB stick or SD card. A kill takes that one
+  program only (setup 23: `OOMPolicy=continue` on each slot, from the drop-in
+  `/etc/systemd/system/shipify-box-.service.d/50-oom.conf`). Before, systemd then stopped the
+  whole slot, with its runner and its run.
 - **Each slot's count:** each slot is a systemd service, and systemd gives each service a group of
   its own (a cgroup) that counts its memory. `box health` reads it: the most each slot has used,
   and any task killed for memory. No slot has a limit of its own: a task alone gets the whole box,
@@ -198,6 +203,71 @@ included, so every box is set up and tested the same way.
 
 **More boxes share the work:** any free slot on any box takes the next run. A task runs one at a
 time, and carries on from any box: its branch and status live on GitHub.
+
+## When no box is online: GitHub's machines
+
+When every box is offline, tasks run on GitHub's own machines until one is back (ADR 0083). You
+set up nothing for it, and there is no way in.
+
+- **What happens:** the status task's `github` job sets one repo variable, `SHIPIFY_BACKUP` =
+  `github` ([settings.md](settings.md)). New runs then start on `ubuntu-24.04-arm`. The job moves
+  the runs that wait for a box there too (a run started by a push, as a merged plan's, waits for a
+  box). Your default chats get one message each way: "Every box is offline, so tasks run on GitHub's
+  machines until one is back. Moved there: #12, #15." and "workpi is back, so tasks run on your
+  boxes again." The watch's own line on the box ("workpi is offline…", "workpi is back online.") is
+  left to that message (ADR 0084), and said only when the switch's job can't start. A box back
+  while backup runs work: they finish there, and new runs go to the box. A
+  run GitHub didn't let it move is said once ("Couldn't move #15 (…) yet: Shipify tries again
+  hourly."), and tried again each hour until it moves.
+- **How soon:** your words from a chat, with every box offline, ask for it at once: "Got it" says
+  "No box is online, so Shipify is turning on GitHub's machines as the backup: it starts there in a
+  minute or two.", and the switch comes about a minute later. Otherwise the watch asks: at its next
+  look (every 5 minutes) when a task's run already waits, else once every box has been offline 4
+  minutes. While you look at the web chat, its list asks too, as soon as it sees a task's run wait
+  with every box offline. Each is one ask: words or a list's look within 10 minutes of any ask, the
+  watch's included, ring nothing again (ADR 0084). Back: up to about 7 minutes. The web chat shows each step: the door's line
+  under your message, then the run's "Switching to GitHub's machine…" and "Starting on GitHub's
+  machine", not "Waiting for a box"; Setup's "Needs a look" says Shipify is switching tasks to
+  GitHub's machines, then that they take tasks until a box is back.
+- **What counts as online:** a slot that GitHub lists online or busy, or that runs a job now (its
+  job's record names the slot). GitHub's runner list can say a box's slots are offline for many
+  minutes while they take and run jobs; Shipify trusts what a slot does, so a box at work never
+  turns the backup on, and the chat and the watch show it online. The runs in progress are read
+  only while a box looks offline on the list. An idle box that the list calls offline counts as
+  offline until the list catches up.
+- **When it doesn't:** a box offline under 4 minutes (a restart) with no words or run waiting;
+  every box busy but none offline (the backup isn't overflow: runs wait, as before); a box online
+  without its `sandbox` label (it counts as online; `ship doctor` names it); a copy with no box yet.
+- **Each run sets itself up:** Node 26 and pnpm from box setup itself (`SHIPIFY_LAYER=node`, as a
+  box has them), Shipify's built CLI and the agent's CLI from Actions' cache, and, right before the
+  agent, the sandbox layer of box setup with its check ([The agent's own user](#the-agents-own-user)).
+  GitHub's image leaves much of its disk open to every user, so there the agent and the look server
+  see the disk read-only, through the view (setup 26, ADR 0084): no agent can change what the job
+  runs after it, and the check takes a few seconds. Until setup 26, the check closed every such
+  file in a walk of the disk, about a minute of each run. No Tailscale, Cockpit or SSH; nothing to
+  install, register, sign in to or approve. Nothing connects in: the runner only connects out to
+  GitHub, and GitHub deletes the machine after the job.
+- **What's off there:** no stay (your next words start a new run, from the branch and the handoff);
+  no [lab](#containers-the-lab) (the agent's prompt says so: a test that needs a container is left
+  to CI or a box); one slot, and no kept caches (a project's packages download each run); the
+  agent's clock is 145 minutes (200 on a box), as GitHub stops a job at 6 hours. Past it, the work is
+  kept and `continue` carries it on. A due run skips a box's own duties (its clean-up, its cache of
+  actions, its setup update, its health).
+- **Speed:** the agent starts about 20 s after its job does, as on a box (an estimate since setup
+  26: CI's `sandbox` job and each run's log show the check's real time), plus the moment GitHub
+  takes to give a machine; 1–2 minutes more the first run after a new commit or agent version. No
+  queue behind a box's slots; installs and checks run faster than on a Pi 4. The agent thinks as
+  fast.
+- **What it costs (estimates):** arm64 is $0.005 a minute, each job rounded up to a minute. GitHub
+  Free includes $12 a month (about 2,400 arm64 minutes), shared with Shipify's CI and your
+  projects' pipelines; Settings → Billing and licensing → Usage shows what's left. A reply takes
+  2–5 minutes, a change 8–20, a due run 1, the switch 2 each way: a down day of 20 tasks is 150–250
+  minutes ($0.75–1.25), a normal day $0. Past the included amount with no payment method, GitHub
+  starts no job, so tasks wait for a box, as before. To be sure you never pay, keep no payment
+  method on GitHub (a $0 budget may not stop jobs). A public copy: free, with 4 vCPU.
+- **What it needs:** the bot's **Variables: Read and write** and the door App's **Variables: Read**,
+  both already part of [setup](setup.md). The first switch says so when one is missing
+  ([troubleshooting.md](troubleshooting.md#boxes)).
 
 ## Once, before the first box
 
@@ -314,7 +384,8 @@ its phone app with the same login.
   when one needs it, once no slot runs a task: setup 21); no sleep (the lid
   does nothing, and sleep is off: on a Pi or a VPS this changes nothing); the hardware watchdog,
   logs kept to 200 MB, and cloud-init off once the setup passes (setup 17); an initrd with no
-  network of its own (setup 20); SSH by key only; the
+  network of its own (setup 20); on a Pi, Bluetooth off, and Wi-Fi too while it's on a cable
+  (setup 27); SSH by key only; the
   user `shipify` (no sudo, its home 0700) running one runner per slot as system services (`shipify-box-<name>`, then
   `shipify-box-<name>-<k>`, with `UMask=0077`); the machine's tools in `/opt/shipify`; the sandbox
   ([below](#the-agents-own-user)), the agents' network wall included; containers for the agents,
@@ -429,6 +500,45 @@ pnpm ship box add --yes  # does it: asks for sudo once
 On a Pi or VPS, the runner and the agent are different Linux users, so nothing the agent does
 reaches the runner's keys or changes what the runner runs next.
 
+**Three layers** (setup 24, ADR 0083): **base** (packages, Node, the OS's own settings),
+**sandbox** (the agents' users, the look server's user, the sudo rule, the network wall, the check)
+and **box** (the runners and their services, the lab, its own updates, `--manage`, cloud-init off).
+A box runs them all. On [GitHub's machine](#when-no-box-is-online-githubs-machines),
+`SHIPIFY_LAYER=node` installs the base layer's Node and pnpm alone, and `SHIPIFY_LAYER=sandbox`
+runs the sandbox layer alone: one slot (`shipify-agent-1`), the job's own user as the runner, its
+home made 0700 (and GitHub's runner's folder closed too), no sudo rule of ours when GitHub's own
+already lets that user start anyone, the wall loaded at once, and no lab. GitHub's image leaves
+`/opt`, `/usr/share`, `/usr/local/bin` and more open to every user (`chmod -R 777`), so there the
+layer also writes the view, `/etc/shipify/view` (setup 26, ADR 0084): the CLI starts the agent and
+the look server through it, in a mount namespace of their own where the disk is read-only, but for
+their home, `/tmp` and `/var/tmp`. Nothing on the disk is changed. It fails closed: it writes
+`/etc/shipify/sandbox-open` as it starts, and removes it only when the check passes. In a job, the
+CLI starts an agent only in a sandbox (a box's slot, or slot 1 on GitHub's machine once its check
+passed and its view is there); otherwise the run stops before the agent and says why.
+
+**A box and GitHub's machine, side by side** (ADR 0084). From your side, a run works the same on
+both: the same words, chats, replies, PRs and agent. The sandbox makes one promise on both, and the
+same check proves it before each agent: the agent can write only its own folder and `/tmp`; it
+and the look server can't change what the job runs after them, read the runner's files or the
+job's keys, use sudo, or reach a private address.
+
+| | On a box | On GitHub's machine (the backup) |
+|---|---|---|
+| When it runs | while a box is online (the default) | only while no box is online (ADR 0083) |
+| The sandbox set up | once, by box setup; each box updates itself | at each run, by box setup's sandbox layer, on a new machine |
+| The disk, for the agent | its OS's own, closed to other users | open to every user (GitHub's image), so the agent and the look server see it read-only, through the view |
+| The check before the agent | yes | the same, plus the view's own two probes |
+| Stays (ADR 0057), containers (ADR 0064) | yes | no: GitHub bills idle minutes, and its Docker is root |
+| Runs at once | one per slot | one per machine |
+| The agent's clock | 200 minutes | 145 minutes (GitHub stops a job at 6 hours) |
+| A project's packages | kept between runs | downloaded each run |
+| Cost | $0 | GitHub's minutes, from the plan's included amount |
+
+A box has no view: making one needs root, and a box's runner has none on purpose (only the box's
+own update runs as root). Its disk doesn't need one. The two ways live in one function in
+`cli/lib/sandbox.ts` (`sudoAs()`, how the agent is started) and one `if` in the sandbox layer (the
+view written, and its two probes); the rest is one path for both.
+
 | | The runner (`shipify`) | Slot k's agent (`shipify-agent-<k>`) |
 |---|---|---|
 | Its folders | `/home/shipify` (0700): the runners, jobs' folders, logins, caches, its cache of actions (setup 19) | `/srv/shipify-agent-<k>` (2711): its runs; the runner may only pass through to a run's `out/`, and other users can pass through but never list it or enter a folder in it |
@@ -495,10 +605,21 @@ reaches the runner's keys or changes what the runner runs next.
   `shipify-agents-net.service` loaded the network rule (below). A setup whose check fails (setup
   14) leaves `/etc/shipify/sandbox-open`: until a setup passes and takes it away, no task's agent
   starts on the box, and the run says why. The due run and the clean-up still run, and say so.
+  Since setup 24 it also proves no agent may use sudo (`sudo -l -U`) and none is in a group that
+  gives the machine or the runner's files (docker, adm, sudo, admin, wheel, lxd, systemd-journal,
+  the runner's group), nor the raw disk (disk, since setup 26). Since setup 26, as each agent and the
+  look server, started as a run starts them: none can change `/opt`, the machine's tools,
+  `/usr/local/bin` or git's templates, and each agent can write its own folder and `/tmp`. On
+  GitHub's machine it also proves the job's temp folder and workspace, the runner's folder and the
+  job process's environment closed, that root reaches 168.63.129.16:80 while no agent nor the look
+  server does, and the view itself: a folder and a file open to every user, which it makes on the
+  disk, stay unchanged through the view, in a user namespace of the agent's own too; it sets
+  `kernel.yama.ptrace_scope` to 1 when it's lower (a box's is yours).
 - **Its network: the internet, never a private network** (setup 9). An agent and its containers
   reach what the work needs (GitHub, npm, the agent's API), and no private address: not your home
   network (the router, a camera, a NAS, homepi), not the tailnet, nor a cloud's metadata address
-  (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`).
+  (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`), nor Azure's host address
+  `168.63.129.16`, where GitHub's machines run (setup 24; its DNS, port 53, stays open).
   - **No IPv6 address but `::1`** (setup 11): a home network's IPv6 addresses are public (the
     ISP's prefix, which changes), so no list of private ones holds. The internet stays open over
     IPv4.
@@ -614,9 +735,19 @@ It looks after itself too (setup 17), with nothing for you to do:
 - **Updates:** Ubuntu's security and normal updates install every day (normal ones carry bug fixes,
   such as Podman's), and gh's, Tailscale's and Cockpit's. An update that needs a restart (a new
   kernel) gets it from 04:30, once no slot runs a task (setup 21): a timer,
-  `shipify-box-restart.timer`, tries every 10 minutes until 06:50, and a task that outlasts that
+  `shipify-restart.timer` (setup 22's name; setup 21 named it `shipify-box-restart`, as a slot is
+  named), tries every 10 minutes until 06:50, and a task that outlasts that
   waits for the next night. Before setup 21, Ubuntu's own restart came at 04:30 whatever ran, and
   cut a task off. `box health` says when a restart is waiting.
+- **A runner that stops hearing from GitHub (setup 22):** while it waits for a job, a slot's
+  runner holds a connection GitHub answers about once a minute. After a power cut, workpi's three
+  runners went quiet at once while the Pi, its network and Tailscale were fine: they hung, said
+  nothing, and never reconnected, so the box sat offline until a power cycle. Now a check
+  (`shipify-slots-check.timer`, every 5 minutes) restarts a slot whose runner has received
+  nothing for 10 minutes, when it runs no job and has been up 10 minutes. A slot running a job is
+  never touched. Each restart is in its log: `journalctl -u shipify-slots-check`. It's the same on
+  every box with systemd (a Pi, a PC, a VM, a VPS, WSL with systemd on), x64 or arm64. A box in
+  Docker has no systemd: its container starts again a slot that stops, not one that hangs.
 - **A hang:** systemd's watchdog (`/etc/systemd/system.conf.d/50-shipify-box.conf`) keeps the
   hardware's own timer going; when the kernel or systemd stops for 30 seconds, the timer restarts
   the machine, and a restart that hangs is forced after 2 minutes. A Pi has such a timer; most VPSs
@@ -644,9 +775,22 @@ It looks after itself too (setup 17), with nothing for you to do:
   each setup looks at the initrd itself, so one that wasn't made (the setup's output says why) is
   made at the next run. To check after a restart: `ls /run/systemd/network` lists only netplan's
   file, and `ip -4 addr` shows the address.
+- **A Pi's radios off while the box doesn't use them (setup 27):** Bluetooth always, as no box
+  uses it, and Wi-Fi while no Wi-Fi link is up and no Wi-Fi network is set in netplan's files: a
+  box on a cable. Less draws power (about 0.2 W for both, an estimate: less than a dollar a year)
+  and nothing reaches the box over the air. The Pi's firmware turns them off from the next restart
+  (the one an update asks for, from 04:30, or a power cut), so their drivers don't load: Shipify's
+  lines at the end of `/boot/firmware/config.txt`, between its two comments, with
+  `dtoverlay=disable-bt` and `dtoverlay=disable-wifi` (a Pi 5 takes the same names). Each setup
+  writes them again, so a Wi-Fi network set later turns Wi-Fi back on at the setup's next run,
+  from the restart after it ([Using it anywhere](#using-it-anywhere)). config.txt changes only
+  when it differs, through a copy renamed over it, so a power cut never leaves half a file. HDMI,
+  sound, the camera's port and the LEDs stay as they are: unused, they draw next to nothing, and
+  the LEDs show the Pi is on. To check after a restart: `ls /sys/class/bluetooth` lists nothing,
+  and on a cable `ip link` shows no `wlan0`. Any other machine changes nothing.
 
-This PC without `--manage` keeps its own watchdog, logs, cloud-init and initrd, as it keeps its
-power settings.
+This PC without `--manage` keeps its own watchdog, logs, cloud-init, initrd and radios, as it keeps
+its power settings.
 
 ## Fast and current
 
@@ -704,9 +848,10 @@ across its slots, one per 4 cores (task #791): each waits up to 15 minutes for i
 finish only as long as its own clock has room), then runs anyway. The box's check of an
 agent's new version (ADR 0079) takes at most 10 minutes of what's left of the session's 200, so
 it needs no limit of its own: a session that used them all leaves it to your `continue`. A run cut off anyway is
-marked Stopped by the watch, and your `continue` carries it on from where it got to. A box that
-restarts or loses power mid-run loses that run's work since its start: the agent's commits leave
-the box when the run ends.
+started once more by the watch, and carries on from where it got to; when that one is cut off
+too, the task is marked Stopped, and your `continue` carries it on. A box that restarts or loses
+power mid-run loses that run's work since its start: the agent's commits leave the box when the
+run ends.
 
 ## Commands
 
@@ -751,8 +896,9 @@ the box when the run ends.
   Actions log shows each step as it goes.
 - **Stop, start or restart it:** Cockpit → Services, or `sudo systemctl stop|start|restart
   shipify-box-<name> shipify-box-<name>-2 …`; logs: `journalctl -u 'shipify-box-<name>*' -f`.
-- **A task cut off mid-run** (a restart, a power cut): the watch marks it Stopped and tells you
-  once; reply `continue` and any box carries it on.
+- **A task cut off mid-run** (a restart, a power cut): the watch starts it once more by itself,
+  and any box carries it on. When that run is cut off too, the watch marks the task Stopped and
+  tells you once; reply `continue`.
 - **Run its setup again** only when the box says it can't do it alone (a box set up by 16 or
   older, a slot to register again, a sign-in), while no task runs: on the box, its `here.sh`
   command again; from a PC, `pnpm ship box add <user@host> --manage --yes`.
@@ -776,8 +922,8 @@ curl -fsSL https://github.com/<owner>/shipify-template/releases/latest/download/
   the machine (its slots on GitHub, services, users, folders and rules, as `--remove --purge`),
   then the box set up again, with the same name and as many slots as it had (`--slots` to change
   it).
-- **What stays:** the machine's own (automatic updates, SSH, zram, the watchdog, Tailscale,
-  Cockpit, the firewall), and anything else of yours on it. The slots' caches and images download again.
+- **What stays:** the machine's own (automatic updates, SSH, zram, the watchdog, a Pi's radios
+  off, Tailscale, Cockpit, the firewall), and anything else of yours on it. The slots' caches and images download again.
 - **It refuses** while a slot runs a task, and on a machine that is another box.
 - **If it stops,** the same command carries on: a purge that stopped is finished first.
 - **Still wrong after it?** Write the OS fresh: [below](#a-new-disk-an-ssd-or-a-fresh-os).
@@ -856,10 +1002,12 @@ OS does the same; nothing is lost either way, since a box holds nothing that isn
    sudo rm -f /etc/containers/shipify-agents.conf /etc/containers/registries.conf.d/50-shipify.conf /etc/containers/nodocker
    ```
 4. **What stays, as the machine's own:** automatic updates (with the restart from 04:30, the
-   timer `shipify-box-restart`), Ubuntu's
+   timer `shipify-restart`), Ubuntu's
    normal updates where setup added them (`/etc/apt/sources.list.d/shipify-updates.sources`), SSH
-   by key only, zram, the watchdog, the journal's limit, cloud-init off, and with `--manage`
-   Tailscale, Cockpit, the firewall and avahi off. A laptop you take
+   by key only, zram, the watchdog, the journal's limit, cloud-init off, a Pi's radios off, and
+   with `--manage` Tailscale, Cockpit, the firewall and avahi off. A Pi gets its radios back once
+   you delete Shipify's lines at the end of `/boot/firmware/config.txt` (from its first comment to
+   `# Shipify box setup: end.`), then a restart. A laptop you take
    back sleeps again with `sudo rm /etc/systemd/logind.conf.d/50-shipify-box.conf` and `sudo
    systemctl unmask sleep.target suspend.target hibernate.target hybrid-sleep.target
    suspend-then-hibernate.target`, then a restart. The watchdog, the journal's limit and
@@ -920,12 +1068,33 @@ CPU and disk.
 
 ## Using it anywhere
 
-- **Any network works:** the box only connects out (GitHub, the agent's API, npm). More Wi-Fi
-  networks go under `access-points:` in `/etc/netplan/50-cloud-init.yaml` (then `sudo netplan
-  apply`).
+- **Any network works:** the box only connects out (GitHub, the agent's API, npm), and gets its
+  address from the router (DHCP). Nothing on it names your router or an address of your network:
+  the firewall lets in Tailscale's interface, not an address, and the agents' wall refuses every
+  private range. So a new router, or another place, needs nothing from you on Ethernet: plug it
+  in and power it on.
+- **Wi-Fi:** the box joins only the networks set on it (in Imager, or later under
+  `access-points:` in `/etc/netplan/50-cloud-init.yaml`). Add a new one before you move the box,
+  while you can still reach it, with `sudo netplan try`: it goes back by itself unless you confirm,
+  so a mistake can't cut you off. A network with a sign-in page (a hotel's, a café's) doesn't
+  work: the box can't sign in. A phone's hotspot does. A Pi that was on a cable with no Wi-Fi
+  network set has its Wi-Fi off (setup 27): add the network while it's still on the cable, run its
+  setup again (the same `box add` or `here.sh` command), then restart it, and only then take the
+  cable out.
+- **After a move:** it starts as after a power cut. Its slots connect to GitHub again, and a slot
+  that hangs starts again within about 15 minutes (setup 22). Tailscale connects again by itself,
+  through its relays when a network blocks a direct path, so its name and Cockpit's address stay
+  the same. `/ping` shows it's back. Off for more than 14 days, GitHub forgets its slots: run its
+  setup again.
 - **SSH from anywhere:** with `--manage`, `ssh <user>@<hostname>` over Tailscale, at home too:
   its home address takes no SSH (setup 13), unless `--lan-ssh <range>` (setup 17). An alias like
-  `mybox` points at its Tailscale name.
+  `mybox` points at its Tailscale name, never at its home address, which a new router changes.
+  `--lan-ssh` keeps the old network's range: on a new network, run the setup again with the new
+  range, or without it on a network you share (an office).
+- **Your own devices' keys expire too:** the box's key doesn't, once you disable its key expiry
+  ([above](#managing-it-from-a-browser)), but a phone's or a laptop's expires after 180 days
+  (Tailscale's default), and that device can't reach the box until you sign in again in its
+  Tailscale app. Tailscale's admin page → Machines shows each one's expiry.
 
 ## About the OS
 
@@ -990,6 +1159,7 @@ PC, `pnpm ship box add <user@host> --manage --yes`. Either works, while no task 
 | this PC's box goes offline when you close WSL | the `.wslconfig` idle timeouts ([This PC](#this-pc)) |
 | `ship doctor` says the kernel is 39-bit | write Ubuntu Server 24.04 LTS instead |
 | offline after a power cut | wait a minute; then Cockpit, or `ssh` in and `sudo systemctl status shipify-box-<name>` |
+| offline on GitHub while the machine is up (Cockpit or `ssh` answers) | its runners stopped hearing from GitHub: setup 22's check starts each slot again within 15 minutes (`journalctl -u shipify-slots-check` says so). Before setup 22, or sooner: `sudo systemctl restart 'shipify-box-*'` |
 | a box's clean-up waits in the queue | its slots lack the `box-<name>` label: run `box add` again |
 | a box vanished from `box list` | GitHub removes a runner that's been off 14 days: run its setup again, which registers its slots again |
 | your chat says a box "couldn't update its own setup" | the reason is in that message (the setup's ✗ lines), the whole setup in the due run's log and in `/var/log/shipify-box-update.log` on the box. It tries again a day later; a fix on main reaches it then. To do it now, run it again |

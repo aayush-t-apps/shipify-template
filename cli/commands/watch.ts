@@ -1,25 +1,24 @@
 // The watch's runs (ADR 0019, docs/watch.md): what watch.yml runs when the watch (the edge's check
 // every 5 minutes) or you press one of its buttons. Each is one job:
 //   due      what's due now (lib: taskDue starts each due task's own run and closes a quiet part),
-//            each box's weekly clean-up once its last is a week old, this box's runner's cache of
+//            each box's weekly clean-up once its last is a week old, and once a week in all the
+//            weekly steps: closed chats' files and the 30-day close (task/sweep.ts, ADR 0069),
+//            here so they never wait for a box (task #876), this box's runner's cache of
 //            actions filled (lib/action-cache.ts), its own setup update when main's is newer
 //            (lib/box-update.ts), its health, and the schedule (the soonest time is
 //            `watch.next`, which the watch reads)
 //   cleanup  one box's weekly clean-up: its own setup update when it's due, closed or deleted
 //            tasks' folders, the agents' leftover run folders (lib/sandbox.ts), old agent
 //            installs, the runner's cache of actions kept to the pins, doctor (the workflow
-//            prunes the package caches after, while no other slot runs); and, once a week in
-//            all, closed chats' files and the 30-day close (task/sweep.ts, ADR 0069)
+//            prunes the package caches after, while no other slot runs)
 //   alert    what the watch saw change: a box offline, back, new or gone (its console link then
-//            taken out by the status task's github job); an app failing or back
+//            taken out by the status task's github job); an app failing or back; the backup
+//            switch to follow the boxes (the status task's github job flips it, ADR 0083)
 // A box knows none of this: it runs what the queue hands it. The status issue is the record.
 import { readdirSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { NEEDS_YOU_LABEL, replyLine, STATUS_LABEL, whose } from "../contracts/index.ts";
-import { tellDoor } from "../kernel/door.ts";
-import { hash8 } from "../kernel/keys.ts";
-import { replyTo } from "../kernel/route.ts";
+import { backupFound, NEEDS_YOU_LABEL, STATUS_LABEL, whose } from "../contracts/index.ts";
 import { doorLogin } from "../kernel/snapshot.ts";
 import { actionsSaid, boxPins, keepActions } from "../lib/action-cache.ts";
 import { agentNews, tidyTools } from "../lib/agent-install.ts";
@@ -27,15 +26,13 @@ import { loadExecutors } from "../lib/agents.ts";
 import { boxFacts } from "../lib/box-facts.ts";
 import { otherSlotBusy, type Updated, updateBox } from "../lib/box-update.ts";
 import { findStack } from "../lib/catalog.ts";
-import { defaultChannels } from "../lib/channels.ts";
 import { copySetting, PLATFORM_ROOT } from "../lib/config.ts";
 import { CONSOLES, consolesOf } from "../lib/consoles.ts";
 import { platformRepo } from "../lib/github.ts";
 import { readKeyDates } from "../lib/key-dates.ts";
 import { nodeEnding } from "../lib/node-support.ts";
 import { ok, type Result } from "../lib/output.ts";
-import { readPeople } from "../lib/people.ts";
-import { cleanStaleRuns, pruneContainers } from "../lib/sandbox.ts";
+import { cleanStaleRuns, onGitHubMachine, pruneContainers } from "../lib/sandbox.ts";
 import {
   addEvent,
   applyFindings,
@@ -53,7 +50,8 @@ import { findStatus, type TaskState } from "../lib/task.ts";
 import { newer } from "../lib/versions.ts";
 import { cleanupsUnderWay, pressWatch, watchRuns } from "../lib/watch.ts";
 import { doctor } from "./doctor.ts";
-import { rec, timeZone, tryOr } from "./task/context.ts";
+import { alertReply, toYourChats } from "./task/alert.ts";
+import { BACKUP_MACHINE, rec, timeZone, tryOr } from "./task/context.ts";
 import {
   countSkills,
   type DigestFacts,
@@ -64,13 +62,16 @@ import {
   projectsWeek,
 } from "./task/digest.ts";
 import { type Due, keepRecipes } from "./task/due.ts";
-import { goneLinked, startLeftovers } from "./task/leftovers.ts";
+import { jobReasons, startLeftovers } from "./task/leftovers.ts";
 import { nearlyFull, readNotebook } from "./task/notebook.ts";
-import { sweep, sweepOnce } from "./task/sweep.ts";
+import { weeklySteps } from "./task/sweep.ts";
 import { cleanUpTasks, runUrl, taskDue } from "./task.ts";
 
 const WEEK = 7 * 24 * 60 * 60_000;
 const inActions = () => process.env.GITHUB_ACTIONS === "true";
+/** In a job on a box: not GitHub's machine, where a due run goes while no box is online (ADR 0083)
+ * and has no box of its own to clean up, update or report on. */
+const onABox = () => inActions() && !onGitHubMachine();
 /**
  * The runner's cache of actions (box setup 19, lib/action-cache.ts), kept to the box's workflows'
  * pins; `prune` removes the rest. Nothing on a box before setup 19, or a PC.
@@ -85,7 +86,10 @@ const keepCache = (prune: boolean) =>
  * The box this run is on: the box its slot belongs to (SHIPIFY_BOX, from the slot's `.env`, ADR
  * 0020), else its runner's name in a job, else this machine's name.
  */
-const thisBox = () => process.env.SHIPIFY_BOX || process.env.RUNNER_NAME || hostname();
+const thisBox = () =>
+  onGitHubMachine()
+    ? BACKUP_MACHINE
+    : process.env.SHIPIFY_BOX || process.env.RUNNER_NAME || hostname();
 
 /** The due run: what's due, each box's clean-up once a week, this box's health, the schedule. */
 export async function watchDue(): Promise<Result> {
@@ -101,7 +105,7 @@ export async function watchDue(): Promise<Result> {
   // none yet), unless it's offline or one is already under way.
   const record = readStatusIssue();
   const boxes = new Set(Object.keys(record.boxes));
-  if (inActions()) boxes.add(box);
+  if (onABox()) boxes.add(box);
   const underWay = cleanupsUnderWay(watchRuns(repo));
   const started: string[] = [];
   for (const name of [...boxes].sort()) {
@@ -116,6 +120,14 @@ export async function watchDue(): Promise<Result> {
         : `couldn't start ${name}'s clean-up: ${r.error.slice(0, 200)}`,
     );
   }
+  // The weekly steps (ADR 0069), once a week in all: here, wherever this run is, so they never
+  // wait for a box (task #876). From this run's start, so a week missed catches up. Whether they're
+  // due comes from the record read above; the update reads it again to take them.
+  const swept = await weeklySteps(at, {
+    read: () => record,
+    update: (change) => updateStatusIssue(change, { timeZone: timeZone() }),
+  });
+  if (swept) events.push(`Weekly clean-up: ${swept.said}`);
   // The weekly digest (ADR 0053): its next time kept in the record, and what waits on you read only
   // when it's said.
   const digestAt = digestNext(copySetting("SHIPIFY_DIGEST"), at, timeZone());
@@ -142,16 +154,18 @@ export async function watchDue(): Promise<Result> {
   // executors.json names, with no key, only when it's said.
   const agents = sayDigest ? ((await agentNews(loadExecutors())) ?? null) : undefined;
   // The runner's cache of actions on this box (box setup 19): a pin new since, downloaded once.
-  const cached = actionsSaid(await keepCache(false));
+  const cached = onABox() ? actionsSaid(await keepCache(false)) : "";
   if (cached) events.push(`${box}: ${cached}`);
   // This box's own setup update (box setup 14), when main's is newer: last, as it takes minutes.
-  const updated = inActions() ? tryOr(() => updateBox(box), undefined) : undefined;
+  const updated = onABox() ? tryOr(() => updateBox(box), undefined) : undefined;
   const posted = updateStatusIssue(
     (s) => {
       s.watch = { ...s.watch, last: at.toISOString(), box, run: runUrl(), digest: digestAt };
       setUpcoming(s, data.upcoming);
       for (const e of events) addEvent(s, e, at.toISOString());
       const update = sayUpdate(s, updated, at.toISOString());
+      // What the weekly steps did, for the digest's Files line; two that failed in a row: said.
+      const sweptSays = swept ? setSwept(s, swept) : undefined;
       // Every app, for the edge's /apps and its health guard (ADR 0031), keeping what the watch saw.
       // What the watch saw (failing) and what an operation said (paused) are kept.
       if (data.apps.length)
@@ -167,7 +181,7 @@ export async function watchDue(): Promise<Result> {
       if (recipes.rows) s.recipes = recipes.rows;
       // Shipify's own repos as just read, for /repos and the web chat's Change a repo (ADR 0047).
       if (data.repos) keepRepos(s, data.repos, at.toISOString());
-      const health = inActions() ? setBox(s, box, boxFacts()) : undefined;
+      const health = onABox() ? setBox(s, box, boxFacts()) : undefined;
       // A recipe file that doesn't read is said once (until it changes): never silent.
       const bad = recipes.problems.filter(
         (p) => !s.alerted.includes(`recipe:${p.file}:${p.problem}`),
@@ -199,7 +213,13 @@ export async function watchDue(): Promise<Result> {
             whenHere,
           )
         : "";
-      const text = [update, health, said.length ? `**Recipes**\n\n${said.join("\n")}` : "", digest]
+      const text = [
+        update,
+        health,
+        sweptSays,
+        said.length ? `**Recipes**\n\n${said.join("\n")}` : "",
+        digest,
+      ]
         .filter(Boolean)
         .join("\n\n");
       return text ? alertReply(text) : undefined;
@@ -345,32 +365,14 @@ export async function watchCleanup(boxArg?: string): Promise<Result> {
     detail: c.detail,
     fix: c.fix,
   }));
-  // Closed chats' files and the 30-day close (ADR 0069), once a week however many boxes: taken
-  // after this box's own work, so two boxes started together seldom read the record at once. Due
-  // and written by the clean-up's start, not the time now: the next one starts a week after this
-  // start, so a time written minutes later would make it skip a week. The steps read from the last
-  // one's start, so a clean-up missed for weeks catches up.
-  const swept = await sweepOnce(
-    started,
-    {
-      read: () => readStatusIssue(),
-      update: (change) => updateStatusIssue(change, { timeZone: timeZone() }),
-    },
-    (last) => sweep(started, undefined, last),
-  ).catch((e) => {
-    const failed = `the weekly steps stopped: ${(e as Error).message.slice(0, 160)}`;
-    return { said: failed, deleted: 0, bytes: 0, unclaimed: 0, failed };
-  });
   const agents = `${runs.removed ? `, ${runs.removed} old agent run folder(s) removed` : ""}${runs.failed.length ? `; couldn't clean ${runs.failed.join(", ")}` : ""}${tidied.length ? `, old tools removed (${tidied.join(", ")})` : ""}${images.pruned ? `, containers' images removed (${images.pruned} slot(s))` : ""}${images.failed.length ? `; couldn't prune containers of ${images.failed.join(", ")}` : ""}${onBox && !idle ? "; tools and images left as they are (another slot is busy)" : ""}${cached ? `, ${cached}` : ""}`;
-  const summary = `${t.folders} task folder(s) removed${agents}${swept ? `; ${swept.said}` : ""}${full.length ? `; notebook pages nearly full, to split: ${full.join(", ")}` : ""}${door ? `; ${door}` : ""}`;
+  const summary = `${t.folders} task folder(s) removed${agents}${full.length ? `; notebook pages nearly full, to split: ${full.join(", ")}` : ""}${door ? `; ${door}` : ""}`;
   const posted = updateStatusIssue(
     (s) => {
       const update = sayUpdate(s, updated, at);
       const doctorSays = setCleanup(s, box, { at, run: runUrl(), summary, checks });
-      // Two clean-ups in a row whose steps failed: said, as doctor's checks are.
-      const sweptSays = swept ? setSwept(s, swept) : undefined;
       const health = inActions() ? setBox(s, box, boxFacts()) : undefined;
-      const said = [update, doctorSays, sweptSays, health].filter(Boolean).join("\n\n");
+      const said = [update, doctorSays, health].filter(Boolean).join("\n\n");
       return said ? alertReply(said) : undefined;
     },
     { timeZone: timeZone() },
@@ -391,37 +393,6 @@ function sayUpdate(s: StatusIssueState, u: Updated | undefined, at: string): str
 }
 
 /**
- * Something you'd want to know on the status task, as a reply the door copies to your default
- * channels (an alert: SHIPIFY_SEND), keyed by its words and the hour so a repeat is written once.
- */
-function alertReply(text: string): string {
-  const key = `alert:${hash8(text)}:${new Date().toISOString().slice(0, 13)}`;
-  const people = readPeople().people[0];
-  const to = replyTo({
-    kind: "alert",
-    asked: [],
-    defaults: defaultChannels(),
-    ...(people ? { owner: people } : {}),
-  });
-  const line = replyLine({
-    v: 1,
-    kind: "alert",
-    state: "Alert",
-    title: "Shipify status",
-    links: [],
-    to,
-    key,
-  });
-  return [line, text].join("\n\n");
-}
-
-/** The door told of an alert just posted, so it reaches your chat now (else the watch's notice). */
-async function toYourChats(posted: { issue?: number; comment?: number }) {
-  if (posted.issue && posted.comment)
-    await tellDoor(posted.issue, posted.comment, []).catch(() => {});
-}
-
-/**
  * The watch saw something change (ADR 0031): written on the status task, and, when you'd care, a
  * reply there that the door copies to your default channels. The findings come as the argument, or
  * from the newest findings comment the door App left on the status task with its doorbell.
@@ -432,21 +403,25 @@ export async function watchAlert(json: string | undefined): Promise<Result> {
   const { findings, dropped } = readFindings(raw);
   if (dropped.length)
     process.stderr.write(`  … dropped, not a known name or state: ${dropped.join(", ")}\n`);
+  // A gone box's console link goes with it (task #803), and the backup switch follows the boxes
+  // (ADR 0083): only the bot's key writes a variable, so the status task's github job does each,
+  // on GitHub's machines, started once for both. The job says what it did. Started first: once it
+  // is, the switch's own message says the boxes offline or back, and this comment leaves their
+  // lines to it (ADR 0084), one message each way; if it can't be started, they stay here.
+  const backup = backupFound(raw);
+  const why = jobReasons({ boxes: findings.boxes, backup }, consolesOf(copySetting(CONSOLES)));
+  const started = why.length > 0 && startLeftovers();
   let changed = false;
   const posted = updateStatusIssue(
     (s) => {
       const before = JSON.stringify([s.boxes, s.apps, s.channels, s.alerted]);
-      const comment = applyFindings(s, findings);
+      const comment = applyFindings(s, findings, undefined, started ? backup : undefined);
       changed = JSON.stringify([s.boxes, s.apps, s.channels, s.alerted]) !== before;
       return comment ? alertReply(comment) : undefined;
     },
     { timeZone: timeZone() },
   );
   await toYourChats(posted);
-  // A gone box's console link goes with it (task #803): only the bot's key writes a variable, so
-  // the status task's github job takes it out, on GitHub's machines.
-  const linked = goneLinked(findings.boxes, consolesOf(copySetting(CONSOLES)));
-  const dropping = linked.length > 0 && startLeftovers();
   const seen = [
     ...Object.entries(findings.boxes).map(([n, st]) => `${n} ${st}`),
     ...Object.entries(findings.apps).map(([n, st]) => `${n} ${st}`),
@@ -454,7 +429,7 @@ export async function watchAlert(json: string | undefined): Promise<Result> {
   ];
   return ok(
     "watch alert",
-    `${seen.length ? `${seen.join(", ")}${changed ? "" : " (nothing new)"}` : "nothing to note"}${dropping ? `; ${linked.join(", ")}'s console link goes (the status task's github job)` : ""}`,
+    `${seen.length ? `${seen.join(", ")}${changed ? "" : " (nothing new)"}` : "nothing to note"}${started ? `; ${why.join(" and ")} (the status task's github job)` : ""}`,
   );
 }
 

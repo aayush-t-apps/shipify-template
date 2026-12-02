@@ -41,8 +41,8 @@ which steps hold it. The list of every key, when each expires and how to replace
 
 | Token | Which steps | What it can do |
 |---|---|---|
-| the bot's read-only tokens (one hour each) | plan's, minted right before plan; the finish's, decide's and apply's: plan's while it lasts, else one minted after think (think's `long`; ADR 0059: the finish fetches main with it, with no agent) | read every project: code, PRs, issues, statuses, runs |
-| the agent's read-only token (one hour, minted right before think, and not renewed: an agent working longer reads GitHub only in its first hour, ADR 0059) | think (the agent's copy) | read the same, but in a work run only its project or repo and Shipify; a talk run reads every project, as its profile says. A read run's agent gets none: the box keeps it, for the task and your repos it reads (ADR 0044). A guest run's agent gets no GitHub key at all: its secrets are empty but for its login, and a guest's stay hands its agent no token (ADR 0071, [below](#a-guests-run)) |
+| the bot's read-only tokens (one hour each) | plan's, minted right before plan, which a talk run's agent reads with too (ADR 0081); the finish's, decide's and apply's: plan's while it lasts, else one minted after think (think's `long`; ADR 0059: the finish fetches main with it, with no agent) | read every project: code, PRs, issues, statuses, runs, a PR's checks. Every read token of the job has these same permissions |
+| the agent's read-only token (one hour, minted right before think, and not renewed: an agent working longer reads GitHub only in its first hour, ADR 0059) | think (the agent's copy), when plan names the repos its agent reads (`repos`) | read the same, but in a work run only its project or repo and Shipify. A talk run's agent reads every project, as its profile says: it gets no token of its own, but plan's, which has the same reach (ADR 0081). It could revoke that token, which would only fail its own run's reads after it. A read run's agent gets none: the box keeps it, for the task and your repos it reads (ADR 0044). A guest run's agent gets no GitHub key at all: its secrets are empty but for its login, and a guest's stay hands its agent no token (ADR 0071, [below](#a-guests-run)) |
 | the run's look token (`SHIPIFY_LOOK_TOKEN`, 32 random bytes, made by think for each ask's look server: a stay's turn gets a new one) | think (the agent's copy), when the run offers tools (ADR 0077) | the run's look calls, through its look server on `127.0.0.1`: on this box alone (nothing comes in), and only until the run ends, when the server ends with it |
 | `GITHUB_TOKEN` (the workflow's own) | the task step, plan, decide, apply; the runner of think and of a stay, never their agent (below) | write shipify's issues and comments, start runs |
 | the write token | apply, minted after decide | contents and PRs on the one repo decide named; workflows write whenever the run's commits touch a workflow file, and for the push of a workflow change you approved (below) |
@@ -230,6 +230,64 @@ runs as `shipify-agent-<k>`, a system user with no password and no login shell.
 - **Every box is set up this way,** this PC's too (`box add` with no target): one script, one
   sandbox, and the same check before the label (ADR 0047). On this PC, its SSH settings and network
   are left as they are.
+- **In a job, an agent runs only in a sandbox** (ADR 0083, `onBox()` in `cli/lib/sandbox.ts`): a
+  box's slot, or slot 1 on GitHub's machine once its layer's check passed. Otherwise the run stops
+  before the agent and says why. Before, a run that landed off a box would have run its agent as
+  the runner's own user, which there has sudo. Only your PC, outside Actions, runs an agent as you.
+- **Since setup 24, every box too:** the wall also refuses Azure's host address `168.63.129.16`
+  (after DNS, which stays open), and the check also proves no agent may use sudo and none is in a
+  group that gives the machine or the runner's files (docker, adm, sudo, admin, wheel, lxd,
+  systemd-journal, the runner's group), nor the raw disk (disk, since setup 26).
+- **One promise on every machine** (setup 26, ADR 0084): the agent can write only its own folder
+  and `/tmp`, and neither it nor the look server can change what the job runs after them. The
+  check proves it before an agent starts, on a box and on GitHub's machine alike, as each agent and
+  the look server's user, started as a run starts them: none can change `/opt`, the machine's tools
+  (`/opt/shipify/tool`, GitHub's tool cache), `/usr/local/bin` or git's templates, and each agent
+  can write its own folder and `/tmp`. A box keeps it with its OS's own disk, closed to other
+  users; GitHub's machine with the view (below).
+- **On GitHub's machine** (ADR 0083, while no box is online,
+  [box-setup.md](box-setup.md#when-no-box-is-online-githubs-machines)): each run sets up box
+  setup's sandbox layer (`SHIPIFY_LAYER=sandbox`) and its check, before the agent. The same walls
+  and the same user (`shipify-agent-1`), with these differences:
+  - **The one new risk is the runner's root:** there, the job's own user may start anyone through
+    GitHub's sudo rule. The layer keeps the agent off it: the agent can't use sudo, is in none of
+    the groups above, and can't read the job's temp folder and workspace, the runner's folder or the
+    job process's environment (the check proves each, and sets `kernel.yama.ptrace_scope` to 1).
+    The layer fails closed: `/etc/shipify/sandbox-open` stays until the check passes, so a changed
+    image stops the run before the agent, and the next run gets a new machine. The CLI's umask is
+    077 there.
+  - **Nothing the job runs after the agent is the agent's to change: the disk is read-only to it**
+    (setup 26, ADR 0084). GitHub's image leaves much of its disk open to every user (`chmod -R 777`
+    on `/opt`, `/usr/share`, `/usr/local/bin`, `/usr/lib/jvm` and more), which would let an agent
+    change Shipify's copy in the tool cache or put a `git` ahead of the real one, and the job would
+    run it with its keys. So the agent and the look server see the disk through the view,
+    `/etc/shipify/view`: root's, written by the layer, it starts each command as them in a mount
+    namespace of its own where the disk is read-only, but for the user's home, `/tmp` and
+    `/var/tmp`. Read-only covers every file, whatever the image leaves open; nothing on the disk is
+    changed or closed. A user namespace the agent makes keeps it read-only (the kernel locks those
+    mounts), and the check tries one. Node and pnpm come from box setup itself
+    (`SHIPIFY_LAYER=node`, in `/opt/node`), never the image's tool cache.
+  - **The one rule the view adds:** no process of the agent's or the look server's user runs
+    outside a view while an agent runs, as such a process could reach the writable disk through
+    another's `/proc/<pid>/root`. Every start as them goes through one function, `sudoAs()` in
+    `cli/lib/sandbox.ts`, the kill too, and a test holds the CLI to it; `killAll()` proves none is
+    left before a run. Nothing else starts one: `sudo` starts no systemd user session, there is no
+    linger, and cron and at are denied to them. `onBox()` starts no agent without the view.
+  - **The check proves the view itself:** as each agent and the look server, a folder and a file
+    that every user may change, which the check makes on the disk, can't be changed through it,
+    nor can anything be made in the folder, in a user namespace of its own too. Then the check
+    removes them. If any of it fails, no agent starts, and the next run gets a new machine: there is
+    no fallback.
+  - **Less is kept than on a box:** one run a machine, no kept caches, and GitHub deletes the
+    machine after the job.
+  - **No way in:** no SSH, Tailscale or Cockpit; the runner only connects out to GitHub.
+  - **The host's address refused:** root reaches `168.63.129.16:80`, and the check proves no agent
+    nor the look server does.
+  - **Actions' cache** (the built CLI, the agent's CLI) is written only from main, before the agent
+    starts; its token is never the agent's.
+  - **GitHub sees the run,** as it sees CI.
+  - CI's `sandbox` job runs box setup's Node and the layer with its check, with no key and no
+    agent, when a merge changes `box/setup.sh` or `task.yml`.
 
 ## A repo you don't own
 
@@ -725,15 +783,17 @@ The chat at `/admin/chat/` (ADR 0036) is the edge's first page with scripts, so 
     store's own shapes, checked as before): it must still be in the store.
 - **No secrets in the chat:** your words land on a GitHub task. The page warns before sending
   anything that looks like a key: use `pnpm ship add <tool>` on your PC instead.
-- **Notifications** (ADR 0050):
+- **Notifications** (ADR 0050, through notify, ADR 0082):
   - **What one carries:** the state, the task's number and its title, and where a tap goes. Never
     a reply's words, a file's name or a list, since a lock screen shows it.
   - **Encrypted end to end** (RFC 8291) for each device's own keys: the push service carries it
-    and can't read it. Each is signed (VAPID) with `WEB_PUSH_KEY`, a P-256 key made on your PC,
-    put on the Worker from stdin and never printed or kept anywhere else.
+    and can't read it. Each is signed (VAPID) with Shipify's own P-256 key, which notify made in
+    Shipify's own Durable Object and keeps there: never printed, never a secret anywhere, never
+    handed to another Worker.
   - **Devices only on known push services:** an https address on Google's, Apple's, Mozilla's or
-    Microsoft's, so nobody can point the Worker at another address. Turning one on is a chat
-    `POST`, with the same locks. The edge shows a device as a short id, never its address.
+    Microsoft's, so nobody can point notify at another address. Turning one on is a chat `POST`,
+    with the same locks, and the edge names the chat from your sign-in, never from the request.
+    The edge and notify show a device as a short id, never its address, and log no address.
   - **The service worker** (`sw.js`) is the page's own file (`worker-src 'self'`), keeps only the
     page's own files (the page, its scripts and styles, the Desk's too, its manifest and icon),
     never what the page reads (`api/…`), and opens only addresses inside the chat.
@@ -742,6 +802,23 @@ The chat at `/admin/chat/` (ADR 0036) is the edge's first page with scripts, so 
   - **No button on a notification:** a Yes stays behind your sign-in.
   - **Anyone holding your Cloudflare account** could notify your devices; they can already read
     what the edge reads.
+- **notify** (ADR 0082), the Worker `shipify-notify`, for the web chat and your apps:
+  - **No public address:** no workers.dev, no previews, no routes; its `fetch` answers 404. Only a
+    Worker with a service binding to it reaches it, and only your Workers, in your Cloudflare
+    account, can have one: the account is the boundary, as for every binding. It has no secret.
+  - **One box per app:** each app (Shipify's edge is `shipify`) has its own Durable Object, named
+    by the `app` in its binding's `props`, which only someone who may deploy that Worker can set.
+    Its key, devices and alerts stay in it: one app can't read, change or cancel another's.
+  - **A page alerts only its own phone:** an app's binding names only `Page`, whose every call
+    carries the page's own push subscription; notify works out the phone from it (its address's
+    SHA-256), no call names a phone, and there's no "send now". A push address carries at least
+    120 random bits and is itself the right to send to it (RFC 8030, 8.3 and 8.4); only that page,
+    its push service and notify know it, and notify never gives it back. So a stranger on one of
+    your apps sets, reads and cancels alerts for their own phone only. `cloudflare.mjs` refuses a
+    deploy or a preview whose binding to notify names another way in, another app, or more in its
+    props.
+  - **Room that can't grow without end:** 5 devices and 20 alerts per chat or phone, 1,000
+    devices per app; a gone device goes at once, an idle one after 90 days.
 
 ## What a box keeps between runs
 
@@ -763,7 +840,8 @@ Nothing secret:
   Tailscale (setup 13: no SSH from the home network, unless you ask for it with `--lan-ssh
   <range>`, a private range only (setup 17); IPv6 filtered too; a rule of your own that
   lets more in is listed, never hidden), no private network for the
-  agents and their containers (setup 9), automatic security and normal updates, main's newer setup applied
+  agents and their containers (setup 9), a Pi's radios off while the box doesn't use them, so
+  nothing reaches it over the air (setup 27: Bluetooth always, Wi-Fi on a cable), automatic security and normal updates, main's newer setup applied
   by the box itself (setup 14), and a runner user (`shipify`) with no sudo but its two rules: its
   agents and the look server's user, and that update
   ([box-setup.md](box-setup.md#its-own-updates)).

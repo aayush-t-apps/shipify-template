@@ -1,13 +1,13 @@
-// A browser that takes notifications, for the edge's tests (ADR 0050): its subscription on a push
-// service, as the page sends it, and what it reads from a push, decrypted as RFC 8291 says. And a
-// key like the one `ship add webchat` makes (WEB_PUSH_KEY).
+// A browser that takes notifications, for notify's and the edge's tests (ADR 0050, ADR 0082): its
+// subscription on a push service, as the page sends it, and what it reads from a push, decrypted as
+// RFC 8291 says. And a key like the one an app's box makes.
 import { generateKeyPairSync } from "node:crypto";
 
 const b64u = (b: ArrayBuffer | Uint8Array) =>
   Buffer.from(b instanceof Uint8Array ? b : new Uint8Array(b)).toString("base64url");
 const text = (s: string) => new TextEncoder().encode(s);
 
-/** A WEB_PUSH_KEY: a P-256 private key as a JWK, as `ship add webchat` makes it. */
+/** A P-256 private key as a JWK, as an app's box makes it (newKey). */
 export const pushKey = () =>
   JSON.stringify(
     generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" }),

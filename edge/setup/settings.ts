@@ -111,14 +111,6 @@ const OWN: readonly Setting[] = [
     readBy: "the edge: closed, it writes and sends nothing",
     optional: true,
   },
-  {
-    name: "WEB_PUSH_KEY",
-    lives: ["worker"],
-    what: "what the web chat's notifications are signed with (a P-256 key, made on your PC)",
-    setBy: "`ship add webchat` (`--new` for a new one)",
-    readBy: "the edge, alone: unset, the web chat works and notifies no one",
-    optional: true,
-  },
 ];
 
 /** The edge's own, then each chat channel's secrets: on the Worker, and kept on this PC. */

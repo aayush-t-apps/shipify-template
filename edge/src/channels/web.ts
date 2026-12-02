@@ -2,26 +2,23 @@
 // /admin/chat. It differs in one place: its messages don't come from a platform's webhook but from
 // the edge's own chat routes (edge/src/web/), which call the door directly with a proof made from
 // the door App's key, so `POST /door/web` from outside gets the door's 401. Its replies are read in
-// place, on the task, so `send` only tells your devices one came (ADR 0050: Web Push, push.ts),
-// never with its words. It takes no files: the door keeps every run's files in the chat's store
-// (R2, bound as BUCKET, store.ts) itself, whatever chat a reply is for (door-out.ts, ADR 0071).
-// `file` hands a run what you sent from the page. No log line holds the words, a file's name or a
-// key.
+// place, on the task, so `send` only tells your devices one came (ADR 0050), through notify
+// (ADR 0082, NOTIFY), never with its words. It takes no files: the door keeps every run's files in
+// the chat's store (R2, bound as BUCKET, store.ts) itself, whatever chat a reply is for
+// (door-out.ts, ADR 0071). `file` hands a run what you sent from the page. No log line holds the
+// words, a file's name or a key.
 import { isGuestId } from "../../../cli/contracts/index.ts";
-import type { Deps, Env, Kept } from "../env.ts";
+import type { Alert, Deps, Env } from "../env.ts";
 import {
   bucketOf,
-  devicesOf,
   FILE_REF,
-  keepDevices,
-  kvOf,
   logOf,
+  notifyOf,
   OWN_PROOF_HEADER,
   obj,
   ownProof,
   same,
 } from "../env.ts";
-import { type Note, type Rung, ring, serviceOf } from "../push.ts";
 import { open } from "../store.ts";
 import type { Channel, FileKind, Message, Outgoing, Sent } from "./channel.ts";
 
@@ -106,7 +103,7 @@ const short = (s: string) => (s.length > MOST_BODY ? `${s.slice(0, MOST_BODY - 1
  * thread for a tap. An alert with no task says its first sentence, Shipify's own words. Never a
  * reply's words, a file's name or a list: a lock screen shows it.
  */
-function noteOf(out: Outgoing, origin: string, chat = ""): Note {
+function alertOf(out: Outgoing, origin: string, chat = ""): Alert {
   // A guest's device opens their own door (ADR 0071).
   const base = isGuestId(chat) ? "/guest" : "/admin/chat";
   const first = out.text
@@ -115,15 +112,12 @@ function noteOf(out: Outgoing, origin: string, chat = ""): Note {
     ?.trim();
   const body = out.task ? out.title?.trim() : first;
   return {
-    web_push: 8030,
-    notification: {
-      title: out.task ? `${out.state} · #${out.task}` : out.state,
-      ...(body ? { body: short(body) } : {}),
-      navigate: `${origin}${base}/${out.task ? `#/t/${out.task}` : ""}`,
-      tag: out.task ? `t${out.task}` : "alert",
-      renotify: true,
-      lang: "en",
-    },
+    title: out.task ? `${out.state} · #${out.task}` : out.state,
+    ...(body ? { body: short(body) } : {}),
+    url: `${origin}${base}/${out.task ? `#/t/${out.task}` : ""}`,
+    tag: out.task ? `t${out.task}` : "alert",
+    renotify: true,
+    lang: "en",
   };
 }
 
@@ -153,61 +147,27 @@ export const web: Channel = {
   },
 
   /**
-   * Read in place: the reply is on the task already, so this only tells your devices one came, all
-   * at once, and drops a device its push service calls gone. With no key, store or device, nothing.
-   * Always ok: a notification counts for nothing. One log line says how each device's push service
-   * answered (a 403 refuses the signature, and the device is kept), and any trouble with the store.
+   * Read in place: the reply is on the task already, so this only tells your devices one came,
+   * through notify, which rings each of the chat's devices at once and drops one its push service
+   * calls gone. With no notify or no device, nothing. Always ok: a notification counts for nothing.
+   * One log line says how each device's push service answered (a 403 refuses the signature, and
+   * the device is kept), or why notify didn't take it.
    */
   async send(env: Env, deps: Deps, chat: string, out: Outgoing): Promise<Sent> {
-    const key = env.WEB_PUSH_KEY;
-    const kv = kvOf(env);
+    const notify = notifyOf(env);
     const origin = env.SHIPIFY_DOOR_URL ? new URL(env.SHIPIFY_DOOR_URL).origin : "";
-    if (!key || !kv || !origin) return { ok: true };
+    if (!notify || !origin) return { ok: true };
     const log = logOf(deps, "door.out");
-    const why = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 200);
-    let devices: Kept[];
-    try {
-      devices = await devicesOf(kv, "web", chat);
-    } catch (e) {
-      log.warn("door.out.failed", {
-        why: "notification not sent: the store didn't read",
-        kv: why(e),
-      });
+    const r = await notify
+      .send(chat, alertOf(out, origin, chat))
+      .catch((e: unknown) => ({ ok: false as const, why: String((e as Error)?.message ?? e) }));
+    if (!r.ok) {
+      log.warn("door.out.failed", { why: "notify didn't take it", notify: r.why.slice(0, 200) });
       return { ok: true };
     }
-    if (!devices.length) return { ok: true };
-    const note = noteOf(out, origin, chat);
-    const rung = await Promise.all(devices.map((d) => ring(deps, key, origin, d, note)));
-    // Only what came back gone is dropped, from the list as it is now: a device turned on while
-    // these rang stays.
-    const gone = new Set(devices.filter((_, i) => rung[i]?.rung === "gone").map((d) => d.endpoint));
-    let store: string | undefined;
-    if (gone.size)
-      try {
-        const now = await devicesOf(kv, "web", chat);
-        if (now.some((d) => gone.has(d.endpoint)))
-          await keepDevices(
-            kv,
-            "web",
-            chat,
-            now.filter((d) => !gone.has(d.endpoint)),
-          );
-      } catch (e) {
-        store = why(e);
-      }
-    const count = (r: Rung["rung"]) => rung.filter((x) => x.rung === r).length;
-    const said = {
-      notified: count("ok"),
-      gone: count("gone"),
-      failed: count("failed"),
-      statuses: devices.map((d, i) => `${serviceOf(d.endpoint)} ${rung[i]?.why}`),
-      ...(store ? { kv: store } : {}),
-    };
-    if (said.failed || store)
-      log.warn("door.out.failed", {
-        why: store ? "a gone device wasn't dropped: the store refused" : "notification not taken",
-        ...said,
-      });
+    if (!r.sent && !r.gone && !r.failed) return { ok: true };
+    const said = { notified: r.sent, gone: r.gone, failed: r.failed, statuses: r.answers };
+    if (said.failed) log.warn("door.out.failed", { why: "notification not taken", ...said });
     else log.info("door.out.sent", said);
     return { ok: true };
   },

@@ -21,3 +21,8 @@
 - **Ask:** "can people find my app's subdomains?"
 - **Without it:** the run counted names from crt.sh alone. Its index lags, so the count missed certificates.
 - **Done well:** check crt.sh against a second source (Cert Spotter's API) before you give the count.
+
+### 3. A version target from an older plan
+- **Ask:** "which Node version should we move to?"
+- **Without it:** an older plan named the next LTS as the target. The schedule as of that day put a newer LTS in active support, with a year more, and that major no longer bundled a tool the setup used.
+- **Done well:** read the upstream release schedule as of today, and what the new major removed, before you name the version.

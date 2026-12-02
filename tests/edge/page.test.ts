@@ -122,6 +122,23 @@ describe("the status page", () => {
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
   });
 
+  it("says the backup is on while GitHub's machines take the tasks (ADR 0083), and nothing while it's off", async () => {
+    const f = setUp();
+    // As the page escapes it.
+    const line = "Backup on: GitHub&#39;s machines take tasks until a box is back.";
+    const off = await get(f, "/admin/status", { "cf-access-jwt-assertion": await token(f.w.at) });
+    expect(await off.text()).not.toContain("Backup on");
+    const g = setUp();
+    g.w.variables.SHIPIFY_BACKUP = "github";
+    g.w.runners[0] = { ...g.w.runners[0], status: "offline" } as never;
+    const on = await get(g, "/admin/status", { "cf-access-jwt-assertion": await token(g.w.at) });
+    const html = await on.text();
+    expect(html).toContain(line);
+    // In the boxes' section, after the boxes.
+    expect(html.indexOf(line)).toBeGreaterThan(html.indexOf('id="boxes"'));
+    expect(html.indexOf(line)).toBeLessThan(html.indexOf('id="coming-up"'));
+  });
+
   it("shows nothing without Access's token, or with one that's forged, for another app, or old", async () => {
     const f = setUp();
     const now = f.w.at;

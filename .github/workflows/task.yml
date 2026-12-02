@@ -1,12 +1,14 @@
 # Tasks (ADR 0031, docs/tasks.md): an issue here is a task, and every message lives on it. Your
 # comments on GitHub, and the door App's comments for you from a chat, start a run of it on a box.
 #   run      task → plan → think → decide → (write tokens minted only now) → apply, in one job on a
-#            box; plan and think each mint a read-only token right before them (an App's lasts an
-#            hour), and decide and apply take plan's unless think ran long, from the App on its
-#            repo's account (ADR 0045): the bot on this one, the repos App on another of your
-#            accounts (SHIPIFY_ACCOUNTS), which the task step names before plan
+#            box; plan mints a read-only token right before it (an App's lasts an hour), which a
+#            talk run's agent reads with too, while a work run's agent gets its own, minted right
+#            before think (ADR 0081); decide and apply take plan's unless think ran long; each from
+#            the App on its repo's account (ADR 0045): the bot on this one, the repos App on another
+#            of your accounts (SHIPIFY_ACCOUNTS), which the task step names before plan
 #   github   on GitHub's machines, with no agent: only what the task's status already has pending
 #            (a merged plan's repo and keys, an operation, PRs to close)
+# While no box is online, the run job runs on GitHub's machine (ADR 0083), with a few steps of its own.
 # Who starts a run: you (SHIPIFY_OWNER), or the door App (SHIPIFY_DOOR_SLUG) for your chat words;
 # never the watch (ADR 0042). A dispatch comes from main only and carries just a task number and
 # which job. A push of merged plans starts their tasks' github jobs. The status issue and notebook
@@ -182,11 +184,12 @@ jobs:
       && (github.event_name == 'workflow_dispatch' || github.event_name == 'push'
           || github.event.sender.login == vars.SHIPIFY_OWNER
           || (vars.SHIPIFY_DOOR_SLUG != '' && github.event.sender.login == format('{0}[bot]', vars.SHIPIFY_DOOR_SLUG)))
-    runs-on: [self-hosted, shipify-box, sandbox]
+    # A box's sandbox slot, or GitHub's machine while no box is online: read as GitHub starts the job.
+    runs-on: ${{ vars.SHIPIFY_BACKUP == 'github' && 'ubuntu-24.04-arm' || fromJSON('["self-hosted","shipify-box","sandbox"]') }}
     # The sum of its clocks (tests/workflows.test.ts): think's steps and the finish (THINK_MINUTES,
     # 353; ADR 0059), plan's follow of a merge's deploy (30), about 15 for setup, decide and apply,
     # and a stay's last turn (STAY_LAST_MINUTES, 55; ADR 0057). A run never outgrows its own job, so whatever stops its
-    # agent, its work is kept (ADR 0035).
+    # agent, its work is kept (ADR 0035). GitHub's machine stops a job at 360: a backup run's fit.
     timeout-minutes: 460
     env:
       ISSUE: ${{ github.event.issue.number || inputs.issue }}
@@ -210,7 +213,7 @@ jobs:
           set -euo pipefail
           find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           # Node 26, or 22 (the one before it) until this box's own setup update moves it.
-          case "$(node --version 2>&1)" in
+          [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || case "$(node --version 2>&1)" in
             v26.*) ;;
             v22.*) echo "::warning::this box's Node is $(node --version), not 26 yet: its own setup update moves it (docs/box-setup.md)" ;;
             *)
@@ -232,6 +235,18 @@ jobs:
             git fetch -q --no-tags --depth 1 "https://github.com/$GITHUB_REPOSITORY" $want
             git checkout -q --detach "$GITHUB_SHA"
           fi
+
+      # GitHub's machine (ADR 0083): box setup's Node, for every step and the agent; Actions' cache.
+      - name: Node and pnpm, as on a box (GitHub's machine)
+        if: runner.environment == 'github-hosted'
+        run: sudo SHIPIFY_LAYER=node bash box/setup.sh
+      - name: Shipify's CLI from Actions' cache (GitHub's machine)
+        id: cli_cache
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/shipify-app/${{ github.sha }}
+          key: shipify-cli-${{ runner.arch }}-${{ github.sha }}
 
       # The CLI every step starts, built once per commit (ADR 0051 B1): one file, its packages inside,
       # next to a read-only clone of Shipify that the agents read too. A copy already built is only
@@ -269,8 +284,17 @@ jobs:
           fi
           # In use from now: the clean-up keeps a copy by its time, so a run in flight keeps its own.
           touch "$dir"
+          # From Actions' cache: the agent's to read, whatever umask the restore had (its only copy).
+          [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || chmod -R a+rX "$base"
           # Every step starts `node "$SHIPIFY_COPY/cli/dist/ship.mjs"`, as does the agent (think.ts).
           echo "SHIPIFY_COPY=$dir" >> "$GITHUB_ENV"
+      - name: Shipify's CLI into Actions' cache, as soon as it's built (GitHub's machine, main only)
+        if: runner.environment == 'github-hosted' && steps.cli_cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/shipify-app/${{ github.sha }}
+          key: shipify-cli-${{ runner.arch }}-${{ github.sha }}
 
       - name: Merged plans start their tasks' repos and builds
         if: github.event_name == 'push'
@@ -289,6 +313,8 @@ jobs:
           SHIPIFY_ISSUES_TOKEN: ${{ github.token }}
         run: node "$SHIPIFY_COPY/cli/dist/ship.mjs" run task "$ISSUE"
 
+      # Also a talk run's agent's (ADR 0081): every project, as the agent's own would be, so one
+      # mint fewer before your reply.
       - name: A read-only token for plan (every project; one hour)
         id: read
         if: github.event_name != 'push' && vars.SHIPIFY_BOT_CLIENT_ID != ''
@@ -303,6 +329,8 @@ jobs:
           permission-issues: read
           permission-statuses: read
           permission-actions: read
+          # A PR's checks, as `gh pr checks` reads them, when you ask why they failed.
+          permission-checks: read
 
       # Not installed there, or GitHub refused it: plan says so, with the fix, and nothing more runs.
       - name: A read-only token for plan on the task's other account (the repos App; one hour)
@@ -320,6 +348,7 @@ jobs:
           permission-issues: read
           permission-statuses: read
           permission-actions: read
+          permission-checks: read
 
       - name: Plan (decide from the task's read; no agent)
         id: plan
@@ -331,12 +360,13 @@ jobs:
           GH_TOKEN: ${{ steps.read.outputs.token }}
         run: node "$SHIPIFY_COPY/cli/dist/ship.mjs" run plan "$ISSUE"
 
-      # A work run's agent reads its project and Shipify (plan's `repos`); a talk run's, every project
-      # (empty `repos`). Minted now, so its hour starts with the agent. A run on another of your
-      # accounts gets Shipify's alone here, for its task's record; its repo's key is the next one's.
+      # A work run's agent reads its project and Shipify (plan's `repos`): its own token, minted now,
+      # so its hour starts with the agent. A talk run's reads every project (empty `repos`): plan's
+      # token, which reads the same (ADR 0081). A run on another of your accounts gets Shipify's alone
+      # here, for its task's record; its repo's key is the next one's.
       - name: The agent's read-only token (a work run's project and Shipify; one hour)
         id: agent_token
-        if: steps.plan.outputs.do == 'think' && vars.SHIPIFY_BOT_CLIENT_ID != ''
+        if: steps.plan.outputs.do == 'think' && steps.plan.outputs.repos != '' && vars.SHIPIFY_BOT_CLIENT_ID != ''
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ vars.SHIPIFY_BOT_CLIENT_ID }}
@@ -370,9 +400,28 @@ jobs:
           # The repo's CI, as `gh pr checks` reads it, for `fix the checks`.
           permission-checks: read
 
+      # GitHub's machine: the agent's CLI cached before the agent starts; then box setup's sandbox
+      # layer, which closes the machine to the agent and proves it. No agent starts unless it passed.
+      - name: The agent's CLI from Actions' cache (GitHub's machine)
+        id: agent_cache
+        if: runner.environment == 'github-hosted' && steps.plan.outputs.agent_cache != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/${{ steps.plan.outputs.agent_cache }}
+          key: shipify-agent-${{ runner.arch }}-${{ steps.plan.outputs.agent_cache }}
       - name: The agent's CLI (pinned in executors.json, installed once in the box's shared tools)
         if: steps.plan.outputs.agent != ''
         run: node "$SHIPIFY_COPY/cli/dist/ship.mjs" run agent "$ISSUE"
+      - name: The agent's CLI into Actions' cache, before the agent (GitHub's machine, main only)
+        if: runner.environment == 'github-hosted' && steps.plan.outputs.agent_cache != '' && steps.agent_cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/${{ steps.plan.outputs.agent_cache }}
+          key: shipify-agent-${{ runner.arch }}-${{ steps.plan.outputs.agent_cache }}
+      - name: The sandbox layer and its check (GitHub's machine, a run that thinks)
+        if: runner.environment == 'github-hosted' && steps.plan.outputs.do == 'think'
+        run: sudo SHIPIFY_LAYER=sandbox SHIPIFY_WALLS="$RUNNER_TEMP $GITHUB_WORKSPACE" bash "$SHIPIFY_COPY/box/setup.sh"
 
       - name: Think (the agent, as the slot's own user; read-only keys only)
         id: think
@@ -381,12 +430,13 @@ jobs:
           # The record's token for the runner's own reads (your `stop`, your words while it works), as
           # a stay's: it lasts the job (ADR 0059). The agent, as its own user, never holds it.
           SHIPIFY_ISSUES_TOKEN: ${{ github.token }}
-          SHIPIFY_READ_TOKEN: ${{ steps.agent_token.outputs.token }}
-          GH_TOKEN: ${{ steps.agent_token.outputs.token }}
+          # Plan's token only when plan named no repos (a talk run), never in place of one that failed.
+          SHIPIFY_READ_TOKEN: ${{ steps.plan.outputs.repos == '' && steps.read.outputs.token || steps.agent_token.outputs.token }}
+          GH_TOKEN: ${{ steps.plan.outputs.repos == '' && steps.read.outputs.token || steps.agent_token.outputs.token }}
           # The agent's login (its own, or its gateway's key: plan names the one secret), handed to
           # the agent's own user by the sandbox, never on a command line.
           SHIPIFY_AGENT_LOGIN: ${{ secrets[steps.plan.outputs.login] }}
-          SHIPIFY_AGENT_READ_TOKEN: ${{ steps.agent_token.outputs.token }}
+          SHIPIFY_AGENT_READ_TOKEN: ${{ steps.plan.outputs.repos == '' && steps.read.outputs.token || steps.agent_token.outputs.token }}
           # A run on another of your accounts (ADR 0045): its repo's key, the repos App's.
           SHIPIFY_ACCOUNT_READ_TOKEN: ${{ steps.agent_account_token.outputs.token }}
           # Each tool's read-only key (tools.json's look secrets); a write key never reaches this step.
@@ -412,6 +462,7 @@ jobs:
           permission-issues: read
           permission-statuses: read
           permission-actions: read
+          permission-checks: read
 
       # The finish (ADR 0059): a work run's branch brought up to date with main and checked again,
       # with the read key minted just now, so its PR opens up to date however long the agent worked.
@@ -567,6 +618,7 @@ jobs:
           permission-issues: read
           permission-statuses: read
           permission-actions: read
+          permission-checks: read
       - name: A write token for the one repo the stay's answer changes
         id: stay_write
         if: steps.stay.outputs.apply == 'yes' && steps.stay.outputs.repo != '' && steps.stay.outputs.account == '' && vars.SHIPIFY_BOT_CLIENT_ID != ''

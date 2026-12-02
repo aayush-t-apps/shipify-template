@@ -9,6 +9,7 @@ import { fetchAgain } from "./net.ts";
 import { NODE_MAJOR } from "./node-support.ts";
 import { ShipError } from "./output.ts";
 import type { Executor, Executors, Install } from "./plugins/agent.ts";
+import { onGitHubMachine } from "./sandbox.ts";
 import { newer } from "./versions.ts";
 
 /** Where an agent's install lives in the box's shared tools, and its program there. */
@@ -56,6 +57,7 @@ export function installAgent(
   entry: Executor,
   tools = process.env.RUNNER_TOOL_CACHE,
   run = spawnSync,
+  hosted = onGitHubMachine(),
 ): string {
   if (!tools)
     throw new ShipError("No box tools folder (RUNNER_TOOL_CACHE): not on a box.", "blocked");
@@ -93,6 +95,26 @@ export function installAgent(
     if (r.status !== 0)
       throw new ShipError(
         `${id} ${i.version} didn't install: ${String(r.stderr || r.error || "")
+          .trim()
+          .slice(-300)}`,
+        "blocked",
+      );
+  } else if (hosted) {
+    // On GitHub's machine (ADR 0083), a marked install comes from Actions' cache, unpacked under the
+    // job's umask: opened to the agent's user again, a walk that machine makes in a moment.
+    const r = run(
+      "sh",
+      ["-c", 'chmod a+rx "$1" && chmod -R a+rX "$2"', "open", at.dir, at.prefix],
+      {
+        encoding: "utf8",
+        stdio: "pipe",
+      },
+    );
+    if (r.status !== 0)
+      throw new ShipError(
+        `${id} ${i.version} from Actions' cache isn't open to the agent's user: ${String(
+          r.stderr || r.error || "",
+        )
           .trim()
           .slice(-300)}`,
         "blocked",

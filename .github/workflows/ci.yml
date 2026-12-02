@@ -37,6 +37,7 @@ jobs:
       golden: ${{ steps.changed.outputs.golden }}
       release: ${{ steps.changed.outputs.release }}
       edge: ${{ steps.changed.outputs.edge }}
+      sandbox: ${{ steps.changed.outputs.sandbox }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,13 +65,19 @@ jobs:
             || git diff --name-only "$BEFORE" HEAD | grep -qE '^(stacks|presets)/|^cli/lib/(generate|render|catalog)\.ts$|^cli/commands/project\.ts$'; then
             echo "golden=true" >> "$GITHUB_OUTPUT"
           fi
-          # The edge: its own code, the contracts it bundles, and the words it reads, against the commit
-          # the edge runs now (its /health), so a push whose checks failed before its deploy is deployed
-          # by the next one. Not answering, or a commit this history doesn't have: deployed.
+          # What a backup run sets up on GitHub's machine (ADR 0083): box setup, or its run job.
+          if [ "$EVENT" = workflow_dispatch ] || [ -z "$BEFORE" ] || ! git cat-file -e "$BEFORE" 2>/dev/null \
+            || git diff --name-only "$BEFORE" HEAD | grep -qE '^box/setup\.sh$|^\.github/workflows/task\.yml$'; then
+            echo "sandbox=true" >> "$GITHUB_OUTPUT"
+          fi
+          # The edge: its own code, notify's (ADR 0082), the contracts it bundles, and the words it
+          # reads, against the commit the edge runs now (its /health), so a push whose checks failed
+          # before its deploy is deployed by the next one. Not answering, or a commit this history
+          # doesn't have: deployed.
           RUNS=$(curl -fsS --max-time 10 "$DOOR/health" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)
           if [ "$EVENT" = workflow_dispatch ] || [ -z "$RUNS" ] \
             || ! git cat-file -e "$RUNS" 2>/dev/null \
-            || git diff --name-only "$RUNS" HEAD | grep -qE '^(edge/|cli/contracts/|intents\.json$)'; then
+            || git diff --name-only "$RUNS" HEAD | grep -qE '^(edge/|notify/|cli/contracts/|intents\.json$)'; then
             echo "edge=true" >> "$GITHUB_OUTPUT"
           fi
           # A release is the push that sets a new version (ADR 0047), or a version not released here
@@ -106,6 +113,20 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/al.tgz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           tar -xzf "$RUNNER_TEMP/al.tgz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" .github/workflows/*.yml stacks/_base/files/.github/workflows/ship.yml
+
+  sandbox:
+    # Box setup's Node and its sandbox layer with the check, on GitHub's arm64 machine, as a backup
+    # run sets them up (ADR 0083, task.yml), with no key and no agent. verify decides, as for golden.
+    needs: verify
+    if: needs.verify.outputs.sandbox == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo SHIPIFY_LAYER=node bash box/setup.sh
+      - run: sudo SHIPIFY_LAYER=sandbox SHIPIFY_WALLS="$RUNNER_TEMP $GITHUB_WORKSPACE" bash box/setup.sh
 
   golden:
     # Every stack × preset × staging combination, when what makes a project changed (about 1 min).
@@ -232,10 +253,12 @@ jobs:
 
   edge:
     # The edge (ADR 0031): shipify's door and watch, the Worker `shipify`: workers.dev, and your domain if any.
-    # After the checks, when verify says it changed (or by hand). The deploy token is on the two
-    # wrangler steps alone. The Worker's secrets (the door App's key, Telegram's) were set from the
-    # PC and stay as they are: a deploy never sends them. Its plain values come from shipify's
-    # variables. A deploy whose /health doesn't say its commit within 2 minutes is rolled back.
+    # notify first (ADR 0082, the Worker `shipify-notify`, no address of its own): the edge binds
+    # to it, and a deploy fails while it isn't there. After the checks, when verify says either
+    # changed (or by hand). The deploy token is on the Cloudflare steps alone. The edge's secrets
+    # (the door App's key, Telegram's) were set from the PC and stay as they are: a deploy never
+    # sends them; notify has none. Its plain values come from shipify's variables. A deploy whose
+    # /health doesn't say its commit, and that notify answers, within 2 minutes is rolled back.
     needs: verify
     # Only once the door is set up (ADR 0047): a copy without one, a fresh one too, skips it and
     # stays green. `ship door setup` sets SHIPIFY_DOOR_URL before it starts this workflow.
@@ -255,6 +278,14 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Deploy notify (the edge binds to it)
+        id: notify
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_DEPLOY_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          VERSION=$(jq -r .version package.json)
+          pnpm exec wrangler deploy --config notify/wrangler.jsonc --message "notify v$VERSION $GITHUB_SHA"
       - name: Deploy the edge
         id: deploy
         env:
@@ -284,27 +315,57 @@ jobs:
             --var "SHIPIFY_OWNER_ID:$OWNER_ID" \
             --var "SHIPIFY_TIME_ZONE:$TIME_ZONE" \
             --message "edge v$VERSION $GITHUB_SHA"
-      - name: Wait for /health to say this commit (2 minutes)
+      - name: Wait for /health to say this commit, and that notify answers (2 minutes)
         env:
           # The edge's own address, as the door's setup set it: your domain, or workers.dev.
           DOOR_URL: ${{ vars.SHIPIFY_DOOR_URL }}
         run: |
           for _ in $(seq 1 24); do
             if curl -fsS --max-time 5 "$DOOR_URL/health" \
-              | jq -e --arg sha "$GITHUB_SHA" '.commit == $sha' >/dev/null 2>&1; then
-              echo "### The edge is live at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+              | jq -e --arg sha "$GITHUB_SHA" '.commit == $sha and .notify == "ok"' >/dev/null 2>&1; then
+              echo "### The edge and notify are live at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             sleep 5
           done
-          echo "::error::$DOOR_URL/health didn't say $GITHUB_SHA within 2 minutes."
+          echo "::error::$DOOR_URL/health didn't say $GITHUB_SHA, with notify answering, within 2 minutes."
           exit 1
       - name: Roll back
-        if: failure() && steps.deploy.outcome == 'success'
+        if: failure() && (steps.deploy.outcome == 'success' || steps.notify.outcome == 'success')
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_DEPLOY_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          EDGE: ${{ steps.deploy.outcome }}
+        run: |
+          if [ "$EDGE" = success ]; then
+            pnpm exec wrangler rollback --config edge/wrangler.jsonc --yes \
+              --message "rollback: $GITHUB_SHA didn't answer /health"
+          fi
+          # notify's first deploy has no version to go back to: it stays.
+          pnpm exec wrangler rollback --config notify/wrangler.jsonc --yes \
+            --message "rollback: $GITHUB_SHA didn't answer /health" \
+            || echo "notify has no earlier version to go back to."
+          echo "### The edge and notify were rolled back: $GITHUB_SHA didn't answer /health" >> "$GITHUB_STEP_SUMMARY"
+      - name: Take the edge's old notifications key and device lists off (ADR 0082)
+        # notify keeps them now. Once they're gone, two reads and nothing else; remove this step
+        # with Shipify 0.2.0, when every copy has run it. A failure here only warns.
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_DEPLOY_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          pnpm exec wrangler rollback --config edge/wrangler.jsonc --yes \
-            --message "rollback: $GITHUB_SHA didn't answer /health"
-          echo "### The edge was rolled back: $GITHUB_SHA didn't answer /health" >> "$GITHUB_STEP_SUMMARY"
+          API="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          cf() { curl -fsS --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$@"; }
+          if cf "$API/workers/scripts/shipify/secrets" | jq -e 'any(.result[]; .name == "WEB_PUSH_KEY")' >/dev/null; then
+            cf -X DELETE "$API/workers/scripts/shipify/secrets/WEB_PUSH_KEY" >/dev/null \
+              && echo "The edge's old WEB_PUSH_KEY is off." \
+              || echo "::warning::The edge's old WEB_PUSH_KEY wasn't taken off: the next deploy tries again."
+          fi
+          NS=$(cf "$API/workers/scripts/shipify/settings" \
+            | jq -r '.result.bindings[] | select(.type == "kv_namespace" and .name == "FILES") | .namespace_id' || true)
+          [ -n "$NS" ] || exit 0
+          KEYS=$(cf "$API/storage/kv/namespaces/$NS/keys?prefix=push:&limit=1000" | jq -c '[.result[].name]' || echo "[]")
+          if [ "$KEYS" != "[]" ]; then
+            cf -X POST -H "content-type: application/json" "$API/storage/kv/namespaces/$NS/bulk/delete" -d "$KEYS" >/dev/null \
+              && echo "The edge's old device lists are off: $(jq length <<< "$KEYS")." \
+              || echo "::warning::The edge's old device lists weren't taken off: the next deploy tries again."
+          fi

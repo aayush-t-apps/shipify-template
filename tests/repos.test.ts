@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { lookedUp } from "../cli/kernel/snapshot.ts";
+import { lookedUp, namedRepos } from "../cli/kernel/snapshot.ts";
 import { repoOf } from "../cli/lib/github.ts";
 import { type RepoRef, repoFor } from "../cli/lib/projects-on-github.ts";
 import { inertImages } from "../cli/contracts/index.ts";
@@ -47,6 +47,29 @@ describe("looksAt: the repos a task's words name with `look at`", () => {
     expect(looksAt("look at a/..")).toEqual([]);
     expect(looksAt("look at a;b/c")).toEqual([]);
     expect(looksAt("I'll look at it later")).toEqual(["it"]);
+  });
+});
+
+describe("namedRepos: what plan's kept repo lists must have (ADR 0081)", () => {
+  it("names the title's repo and each your new words look at, each on its owner's list", () => {
+    expect(
+      namedRepos({
+        titled: "spotter",
+        fresh: ["look at links and Me/notes", "look at acme/api", "look at someone/else"],
+        own: "me",
+        account: "Acme",
+      }),
+    ).toEqual({ own: ["spotter", "links", "Me/notes"], theirs: ["acme/api"] });
+    // No other account: another's owner/name is on no list, so it never makes yours read again.
+    expect(namedRepos({ fresh: ["look at acme/api"], own: "me" })).toEqual({
+      own: [],
+      theirs: [],
+    });
+    // Words with no `look at` and no titled repo: nothing to have, so a kept list does.
+    expect(namedRepos({ fresh: ["how much disk is free?"], own: "me" })).toEqual({
+      own: [],
+      theirs: [],
+    });
   });
 });
 

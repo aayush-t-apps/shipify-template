@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { Cleanable } from "../cli/commands/task/sweep.ts";
-import { againLine, DEFAULT_VOICE, LIST_HEAD, PRESETS, replyLine } from "../cli/contracts/index.ts";
+import {
+  againLine,
+  DEFAULT_VOICE,
+  LIST_HEAD,
+  PRESETS,
+  problem,
+  replyLine,
+} from "../cli/contracts/index.ts";
 import {
   afterThink,
   type Context,
@@ -182,6 +189,76 @@ describe("plan: what runs at all", () => {
       ] as const)
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
+    }
+  });
+
+  it("carries on as `continue` would in the run the watch started once more for one that ended before it finished, once (task #853)", async () => {
+    const { saidOf } = await import("../cli/kernel/snapshot.ts");
+    const was = process.env.SHIPIFY_DOOR_SLUG;
+    process.env.SHIPIFY_DOOR_SLUG = "shipify-door";
+    try {
+      const comment = (id: number, body: string, login: string) => ({
+        id,
+        body,
+        user: { login },
+        created_at: NOW,
+      });
+      // Only the door App's again line is the watch's: never someone else's copy of it.
+      const marked = saidOf(12, [
+        comment(101, `${againLine}\nStarted it once more.`, "shipify-door[bot]"),
+        comment(102, `${againLine}\nme too`, "stranger"),
+      ]);
+      expect(marked.map((c) => [c.author, c.again])).toEqual([
+        ["other", true],
+        ["other", undefined],
+      ]);
+      const watch = said(103, "Started it once more.", { author: "other", again: true });
+      const ended = ran({ working: 500, failed: { at: NOW, problem: problem("stopped") } });
+      const p = plan(snap({ trigger: { kind: "comment" }, state: ended, said: [watch] }), ctx());
+      expect(p.do).toBe("think");
+      expect(p.do === "think" ? [p.think.why, p.think.fresh] : []).toEqual(["restart", []]);
+      // Its status says it's the start once more, so the watch never starts it again.
+      const st = p.do === "think" ? p.state : undefined;
+      expect([st?.working, st?.again, st?.failed]).toEqual([777, 777, undefined]);
+      // The run that ended was the start once more itself: nothing runs, your `continue` does.
+      const twice = plan(
+        snap({ trigger: { kind: "comment" }, state: { ...ended, again: 500 }, said: [watch] }),
+        ctx(),
+      );
+      expect(twice.do).toBe("nothing");
+      // Your words after it: a run for them as ever, and no start once more.
+      const yours = plan(
+        snap({
+          trigger: { kind: "comment" },
+          state: { ...ended, again: 500 },
+          said: [watch, said(104, "and blue")],
+        }),
+        ctx(),
+      );
+      expect(yours.do === "think" ? [yours.think.why, yours.state.again] : []).toEqual([
+        "comment",
+        undefined,
+      ]);
+      // A repeat's own job runs again as it was: a check its script, never the agent instead.
+      const check = {
+        kind: "check" as const,
+        check: "disk",
+        every: "every hour",
+        next: NOW,
+        fails: 0,
+      };
+      const job = plan(
+        snap({ trigger: { kind: "comment" }, state: { ...ended, repeat: check }, said: [watch] }),
+        ctx(),
+      );
+      expect(job.do === "think" ? [job.think.why, job.think.check, job.state.again] : []).toEqual([
+        "scheduled",
+        "disk",
+        777,
+      ]);
+    } finally {
+      if (was === undefined) delete process.env.SHIPIFY_DOOR_SLUG;
+      else process.env.SHIPIFY_DOOR_SLUG = was;
     }
   });
 
@@ -1159,6 +1236,29 @@ describe("plan: closes", () => {
     expect(p.do).toBe("think");
   });
 
+  it("a chat's words seconds after a close Shipify made carry the task on: a chat has no Close with comment (task #851)", () => {
+    // Its sub-tasks closed it at 09:59:55; your words came from the web chat 5 s later.
+    const closedThen = (s: Said) =>
+      plan(
+        snap({
+          trigger: { kind: "comment" },
+          statusId: 5,
+          issue: { ...snap().issue, state: "closed", closedAt: "2026-10-05T09:59:55.000Z" },
+          state: ran({ phase: "done" }),
+          said: [s],
+        }),
+        ctx(),
+      );
+    const chat = closedThen(viaChat(101, "Is this something we need to fix?"));
+    expect(chat.do).toBe("think");
+    expect(chat.do === "think" && chat.think.fresh).toEqual([101]);
+    expect(kinds(chat.do === "think" ? (chat.writes ?? []) : [])).toContain("reopen");
+    // The same words on GitHub then are its "Close with comment": a parting word, as before.
+    expect(closedThen(said(101, "Is this something we need to fix?")).do).not.toBe("think");
+    // A chat's `close` is still the close's own word.
+    expect(closedThen(viaChat(101, "close")).do).not.toBe("think");
+  });
+
   it("carrying on, it also reads what you wrote before the close that no run read (a merge came first), not what you said as it closed", () => {
     const p = plan(
       snap({
@@ -2011,6 +2111,48 @@ describe("plan: what a dispatch brings", () => {
     expect(push({ repeat: weekly })).not.toHaveProperty("doc");
     // A big change's doc on a task that doesn't repeat still closes it, and its merge builds.
     expect(push({})).toMatchObject({ kind: "part-of", doc: true });
+  });
+
+  it("a tweak's or a feature's PR asked as `part-of` is the change itself: it closes the task, with no build after its merge (task #851)", () => {
+    const work: Think = {
+      profile: "work",
+      project: "playground",
+      why: "comment",
+      notes: [],
+      fresh: [],
+      web: true,
+    };
+    const meta = { readOutside: false, touchesWorkflows: false, commits: true };
+    const push = (lane?: "tweak" | "feature" | "big", st: Partial<TaskState> = {}) =>
+      afterThink(
+        snap({ statusId: 5, state: ran(st) }),
+        { ...newState(), ...ran(st) } as TaskState,
+        work,
+        readResult(
+          JSON.stringify({
+            v: 2,
+            state: "needs-you",
+            text: "Focus has check-ins now.",
+            pr: {
+              kind: "part-of",
+              ...(lane ? { lane } : {}),
+              title: "feat(focus): check-ins",
+              body: "Why.",
+            },
+          }),
+        ),
+        meta,
+        ctx(),
+      ).writes.find((w) => w.w === "push");
+    // Its change doc goes with its code: a feature's PR, whose merge only deploys.
+    expect(push("feature")).toMatchObject({ kind: "closes" });
+    expect(push("feature")).not.toHaveProperty("doc");
+    expect(push("tweak")).toMatchObject({ kind: "closes" });
+    // A big change's doc, or one with no lane said, stays as asked: its merge builds.
+    expect(push("big")).toMatchObject({ kind: "part-of", doc: true });
+    expect(push()).toMatchObject({ kind: "part-of", doc: true });
+    // A repeat's stays `Part of`, as before.
+    expect(push("feature", { repeat: weekly })).toMatchObject({ kind: "part-of" });
   });
 
   it("a repeat its `part-of` PR's merge closed anyway opens again, still repeating, with no build", () => {
@@ -6358,5 +6500,540 @@ describe("your assistant (ADR 0078): a run's memory and Personality, and its nex
     expect(replies(run(answer({ choices: steps })).writes)[0]?.choices).toEqual(steps);
     const listed = run(answer({ choices: steps, notes: [{ topic: "People", line: "x" }] }), true);
     expect(replies(listed.writes)[0]?.choices).toBeUndefined();
+  });
+});
+
+describe("joined splits (ADR 0085): the parts at once, then one result", () => {
+  const meta: ThinkMeta = { readOutside: false, touchesWorkflows: false };
+  const work: Think = {
+    profile: "work",
+    project: "spotter",
+    why: "comment",
+    notes: [],
+    fresh: [101],
+    web: true,
+  };
+  const talk: Think = { profile: "talk", why: "comment", notes: [], fresh: [101], web: true };
+  const r = (over: Partial<Result>): Result => ({ v: 2, state: "done", text: "Done.", ...over });
+  const full = (over: Partial<TaskState> = {}) => ({ ...newState(), ...ran(over) }) as TaskState;
+  const split = [
+    { title: "spotter: the list page", brief: "Change `src/list.ts` only: sort by date." },
+    { title: "spotter: the detail page", brief: "Change `src/detail.ts` only: show the date." },
+  ];
+  const joinedCode = listCode([], [], split, [], [{ join: true }]);
+  const parentSnap = (
+    over: Omit<Partial<Snapshot>, "state"> & { state?: Partial<TaskState> } = {},
+  ) =>
+    snap({
+      statusId: 5,
+      state: ran(),
+      parsed: { kind: "app", project: "spotter", ask: "dates" },
+      ...over,
+      issue: { ...snap().issue, title: "spotter: dates", ...over.issue },
+    });
+  const part = (n: number, over: Partial<Part> = {}): Part => ({
+    number: n,
+    title: `spotter: part ${n}`,
+    state: "open",
+    labels: ["sub-task"],
+    blockedBy: [],
+    ...over,
+  });
+  const merged = { state: "closed" as const, reason: "completed" };
+  const family = (parts: Part[], labels: string[] = ["started"]): Family => ({
+    parent: {
+      number: 12,
+      title: "spotter: dates",
+      body: "Dates everywhere.",
+      state: "open",
+      labels,
+    },
+    parts,
+  });
+  const brief = "Part of #12, joined\n\nChange `src/list.ts` only: sort by date.";
+  const onPart = (n: number, fam: Family) =>
+    snap({
+      n,
+      statusId: 5,
+      state: ran(),
+      issue: {
+        ...snap().issue,
+        title: `spotter: part ${n}`,
+        body: brief,
+        labels: ["sub-task", "working"],
+        author: "run",
+      },
+      parsed: { kind: "app", project: "spotter", ask: `part ${n}` },
+      family: fam,
+    });
+  const asked = r({
+    state: "needs-you",
+    text: "Sorted the list by date.",
+    pr: { kind: "closes", title: "feat: sort by date", body: "Sorts it." },
+  });
+
+  it("lists a joined split for your yes, with its Joined line and a code of its own", () => {
+    const d = afterThink(parentSnap(), full(), work, r({ split, join: true }), meta, ctx());
+    expect(d.state.pending.split).toEqual(split);
+    expect(d.state.pending.join).toBe(true);
+    const reply = replies(d.writes)[0];
+    expect(reply?.text).toContain(
+      "3. Joined: the parts run at the same time, then one PR (or one answer) from all of them.",
+    );
+    expect(reply?.list).toBe(joinedCode);
+    expect(joinedCode).not.toBe(listCode([], [], split));
+  });
+
+  it("lists none that breaks a rule, and says which rule", () => {
+    const refused = (sp: typeof split, think = work, s = parentSnap()) => {
+      const d = afterThink(s, full(), think, r({ split: sp, join: true }), meta, ctx());
+      expect(d.state.pending.split).toBeUndefined();
+      expect(d.state.pending.join).toBeUndefined();
+      return replies(d.writes)[0]?.text ?? "";
+    };
+    expect(refused([split[0], { ...split[1], after: [1] }] as typeof split)).toContain(
+      "none has `after`",
+    );
+    expect(
+      refused([split[0], { ...split[1], title: "links: the detail page" }] as typeof split),
+    ).toContain("must name this task's repo, spotter");
+    expect(
+      refused([split[0], { ...split[1], brief: "Make the detail page nicer." }] as typeof split),
+    ).toContain("names no file it may change");
+    // A question (a run with no repo): each part answers only.
+    expect(refused(split, talk)).toContain("answer only");
+    const asks = split.map((e) => ({ ...e, brief: "Answer only: how fast is it?" }));
+    const ok = afterThink(parentSnap(), full(), talk, r({ split: asks, join: true }), meta, ctx());
+    expect(ok.state.pending.join).toBe(true);
+    // A task with parts already: a joined split is its only split.
+    expect(refused(split, work, parentSnap({ family: family([part(20)]) }))).toContain(
+      "has parts already",
+    );
+  });
+
+  it("opens the parts on your yes, each `Part of #12, joined`, and starts them all", () => {
+    const st = ran({
+      phase: "needs-you",
+      pending: { split, join: true, list: { post: 90, at: NOW } },
+    });
+    const p = plan(
+      parentSnap({
+        trigger: { kind: "comment" },
+        state: st,
+        said: [said(101, `yes ${joinedCode}`)],
+      }),
+      ctx(),
+    );
+    expect(writes(p)).toContainEqual({
+      w: "split",
+      parts: split.map((e) => ({
+        title: e.title,
+        body: `Part of #12, joined\n\n${e.brief}`,
+        after: [],
+        waits: [],
+      })),
+      start: [0, 1],
+      join: true,
+    });
+    expect(p.do === "box" && p.state.join).toBe("waits");
+    expect(p.do === "box" && p.state.pending.join).toBeUndefined();
+    expect(p.do === "box" && p.state.closes).toBeUndefined();
+  });
+
+  it("says the parts started, and that the join follows the last", () => {
+    expect(
+      openedText(
+        [
+          { title: "a", body: "", after: [], waits: [] },
+          { title: "b", body: "", after: [], waits: [] },
+        ],
+        [30, 31],
+        [0, 1],
+        true,
+      ),
+    ).toBe(
+      "Opened #30 and #31 as sub-tasks of this task, and started #30 and #31. When the last one closes, a join run here makes one PR or one answer from them. `stop` starts no more.",
+    );
+  });
+
+  it("a joined part's run is marked, so the box runs no full checks and opens no PR", () => {
+    const s = snap({
+      n: 21,
+      trigger: { kind: "dispatch", job: "run" },
+      issue: {
+        ...snap().issue,
+        title: "spotter: part 21",
+        body: brief,
+        labels: ["sub-task"],
+        author: "run",
+      },
+      parsed: { kind: "app", project: "spotter", ask: "part 21" },
+      family: family([part(21), part(22)]),
+    });
+    const p = plan(s, ctx());
+    expect(p.do === "think" && p.think.why).toBe("sub-task");
+    expect(p.do === "think" && p.think.joined).toBe(true);
+    // A part of a normal split isn't.
+    const normal = plan({ ...s, issue: { ...s.issue, body: "Part of #12\n\nDo it." } }, ctx());
+    expect(normal.do === "think" && normal.think.joined).toBeUndefined();
+  });
+
+  it("a code part ends with its branch pushed, no PR, and closes; the last one starts the join", () => {
+    const first = afterThink(
+      onPart(21, family([part(21), part(22)])),
+      full(),
+      { ...work, why: "sub-task", joined: true },
+      asked,
+      { ...meta, commits: true },
+      ctx(),
+    );
+    expect(first.writes.filter((w) => w.w === "push")).toEqual([
+      { w: "push", repo: "spotter", branch: "task/21-part-21", open: false, join: 12 },
+    ]);
+    expect(first.needs.repo).toBe("spotter");
+    expect(first.writes).toContainEqual({ w: "close", reason: "completed", afterPush: true });
+    expect(first.state.phase).toBe("done");
+    expect(first.state.closes).toBeUndefined();
+    expect(replies(first.writes)[0]).toMatchObject({ kind: "answer", state: "Done" });
+    expect(replies(first.writes)[0]?.text).toContain("Sorted the list by date.");
+    // Its close step starts the parent once a read after its close finds every part closed: what
+    // this run read before its agent is old by then, as the parts run at the same time.
+    const start = { w: "start", n: 12, ifAllClosed: true, afterPush: true };
+    expect(first.writes.filter((w) => w.w === "start" || w.w === "tell")).toEqual([start]);
+    const last = afterThink(
+      onPart(22, family([part(21, merged), part(22)])),
+      full(),
+      { ...work, why: "sub-task", joined: true },
+      asked,
+      { ...meta, commits: true },
+      ctx(),
+    );
+    expect(last.writes.filter((w) => w.w === "start" || w.w === "tell")).toEqual([start]);
+    // The push, the reply, the close, then the parent's start.
+    expect(
+      kinds(last.writes).filter((k) => ["push", "reply", "close", "start"].includes(k)),
+    ).toEqual(["push", "reply", "close", "start"]);
+  });
+
+  it("a part with no commits, or an answer, closes at once and says so", () => {
+    const fam = family([part(21), part(22)]);
+    const none = afterThink(onPart(21, fam), full(), work, asked, meta, ctx());
+    expect(kinds(none.writes)).not.toContain("push");
+    expect(none.writes).toContainEqual({ w: "close", reason: "completed" });
+    expect(none.writes).toContainEqual({ w: "start", n: 12, ifAllClosed: true });
+    expect(replies(none.writes)[0]?.text).toContain("made no commits");
+    const answer = afterThink(
+      onPart(21, fam),
+      full(),
+      talk,
+      r({ text: "Host A: 5 USD." }),
+      meta,
+      ctx(),
+    );
+    expect(answer.writes).toContainEqual({ w: "close", reason: "completed" });
+    expect(answer.state.phase).toBe("done");
+    expect(answer.state.closes).toBeUndefined();
+    expect(replies(answer.writes)[0]?.text).toContain("Host A: 5 USD.");
+    expect(replies(answer.writes)[0]?.text).toContain("goes to the join on #12");
+  });
+
+  it("a part that asks you, fails or lists something stays open, and the join waits", () => {
+    const fam = family([part(21), part(22, merged)]);
+    for (const res of [
+      r({ state: "needs-you", question: "Which date format?" }),
+      r({ state: "failed", text: "It broke." }),
+      r({ calls: [{ tool: "notion", name: "update_page", args: { id: "1" } }] }),
+    ]) {
+      const d = afterThink(onPart(21, fam), full(), work, res, { ...meta, commits: true }, ctx());
+      expect(kinds(d.writes)).not.toContain("close");
+      expect(kinds(d.writes)).not.toContain("start");
+    }
+  });
+
+  it("a part's workflow change is held out of its push, not listed: the join makes it again", () => {
+    const held = {
+      files: [".github/workflows/x.yml"],
+      at: "abc",
+      patch: "diff",
+      sha256: "f".repeat(64),
+      facts: ["(a new file)"],
+      only: false,
+    };
+    const d = afterThink(
+      onPart(21, family([part(21), part(22)])),
+      full(),
+      work,
+      asked,
+      { ...meta, commits: true, holds: true, held },
+      ctx(),
+    );
+    expect(d.state.pending.workflow).toBeUndefined();
+    expect(d.writes).toContainEqual({ w: "close", reason: "completed", afterPush: true });
+    expect(replies(d.writes)[0]?.text).toContain("`.github/workflows/x.yml`) is held out");
+  });
+
+  describe("a joined part closed by hand", () => {
+    const closedPart = (n: number, reason: string, fam: Family) =>
+      snap({
+        n,
+        trigger: { kind: "closed" },
+        statusId: 5,
+        state: ran({ phase: "needs-you" }),
+        issue: {
+          ...snap().issue,
+          title: `spotter: part ${n}`,
+          body: brief,
+          state: "closed",
+          stateReason: reason,
+          closedAt: NOW,
+          labels: ["sub-task"],
+          author: "run",
+        },
+        family: fam,
+      });
+
+    it("done or dropped, its close starts the parent once every part has closed; the parent decides", () => {
+      for (const reason of ["completed", "not_planned"])
+        for (const fam of [
+          family([part(21, merged), part(22)]),
+          family([part(21), part(22)]),
+          family([part(21, { state: "closed", reason: "not_planned" }), part(22)], []),
+        ])
+          expect(
+            writes(plan(closedPart(22, reason, fam), ctx())).filter(
+              (w) => w.w === "start" || w.w === "tell",
+            ),
+          ).toEqual([{ w: "start", n: 12, ifAllClosed: true }]);
+    });
+  });
+
+  describe("the join, on the parent", () => {
+    const closed = [part(21, merged), part(22, { state: "closed", reason: "not_planned" })];
+    const due = parentSnap({
+      trigger: { kind: "dispatch", job: "run" },
+      state: ran({ join: "waits", phase: "answered" }),
+      issue: { ...snap().issue, labels: ["started"] },
+      family: family(closed),
+    });
+
+    it("the last close's start runs its agent once, with `why: join`, and it doesn't stay", () => {
+      const p = plan(due, ctx());
+      expect(p.do === "think" && p.think.why).toBe("join");
+      expect(p.do === "think" && p.think.profile).toBe("work");
+      expect(p.do === "think" && p.think.project).toBe("spotter");
+      expect(p.state?.join).toBe("ran");
+      // The second close's start finds it started: no agent.
+      expect(plan({ ...due, state: { ...due.state, join: "ran" } }, ctx()).do).toBe("nothing");
+      // While a part is open, nothing joins early.
+      expect(plan({ ...due, family: family([closed[0] as Part, part(22)]) }, ctx()).do).toBe(
+        "nothing",
+      );
+      // Like a part's start, it frees its slot.
+      const d = { writes: [], state: full(), needs: {} };
+      expect(staysAfter(due, p, d, { ...meta, session: "s1" }, 20)).toBe(false);
+    });
+
+    it("every part dropped: no join, and the task closes with them, as a split's does", () => {
+      const dropped = { state: "closed" as const, reason: "not_planned" };
+      const p = plan({ ...due, family: family([part(21, dropped), part(22, dropped)]) }, ctx());
+      expect(p.do).toBe("box");
+      expect(writes(p)).toContainEqual({ w: "close", reason: "completed" });
+      expect(replies(writes(p))[0]?.text).toBe(
+        [
+          "All 2 sub-tasks are closed, so this task closes with them:",
+          "",
+          "- #21 `spotter: part 21`: dropped",
+          "- #22 `spotter: part 22`: dropped",
+        ].join("\n"),
+      );
+    });
+
+    it("after your `stop`, the join waits for your `go`, said once; your `go` starts it", () => {
+      const stopped = { ...due, issue: { ...due.issue, labels: [] } };
+      const waits = plan(stopped, ctx());
+      expect(waits.do).toBe("box");
+      expect(replies(writes(waits))[0]).toMatchObject({
+        kind: "needs-you",
+        step: "join-waits",
+        text: "Every part is closed. You said `stop`, so the join waits: say `go` to join them.",
+      });
+      expect(waits.state?.join).toBe("waits");
+      const go = plan(
+        {
+          ...due,
+          trigger: { kind: "comment" },
+          said: [said(101, "go")],
+          issue: { ...due.issue, labels: [] },
+        },
+        ctx(),
+      );
+      expect(go.do === "think" && go.think.why).toBe("join");
+    });
+
+    it("its PR closes the task: no part is open", () => {
+      const s = { ...due, state: { ...due.state, join: "ran" as const } };
+      const d = afterThink(
+        s,
+        full({ join: "ran" }),
+        { ...work, why: "join" },
+        r({ state: "needs-you", pr: { kind: "closes", title: "feat: dates", body: "All." } }),
+        { ...meta, commits: true },
+        ctx(),
+      );
+      expect(d.writes.find((w) => w.w === "push")).toMatchObject({ kind: "closes" });
+    });
+
+    it("its prompt holds each part's brief, and its branch or its answer, as data", () => {
+      const fam = family([
+        part(21, { ...merged, title: "spotter: the list page" }),
+        part(22, merged),
+        part(23, { state: "closed", reason: "not_planned" }),
+      ]);
+      const lines = familyLines({
+        n: 12,
+        family: fam,
+        state: { join: "ran" },
+        joined: [
+          {
+            number: 21,
+            body: "Part of #12, joined\n\nChange `src/list.ts` only.",
+            reply: "Sorted it.\n\nIts branch `task/21-the-list-page` is ready for the join on #12.",
+          },
+          {
+            number: 22,
+            body: "Part of #12, joined\n\nAnswer only: which format?",
+            reply: "ISO 8601.",
+          },
+          { number: 23, body: "Part of #12, joined\n\nChange `src/x.ts`." },
+        ],
+      }).join("\n");
+      expect(lines).toContain("## Parts to join");
+      expect(lines).toContain("### #21 `spotter: the list page`: closed as done");
+      expect(lines).toContain("> Change `src/list.ts` only.");
+      expect(lines).toContain("`git branch -r --list 'origin/task/21-*'`");
+      expect(lines).toContain("> ISO 8601.");
+      expect(lines).toContain("### #23 `spotter: part 23`: dropped");
+      expect(lines).not.toContain("Part of #12, joined");
+      // A long answer is cut at 3,000 characters.
+      const long = familyLines({
+        n: 12,
+        family: fam,
+        state: { join: "ran" },
+        joined: [
+          { number: 22, body: "Part of #12, joined\n\nAnswer only.", reply: "x".repeat(5_000) },
+        ],
+      }).join("\n");
+      expect(long).toContain(`> ${"x".repeat(3_000)}…`);
+      expect(long).not.toContain("x".repeat(3_001));
+    });
+
+    it("a joined part's prompt says how it ends", () => {
+      const lines = familyLines({
+        n: 21,
+        family: family([part(21), part(22)]),
+        issue: { body: brief },
+      }).join("\n");
+      expect(lines).toContain("## Part of #12: spotter: dates");
+      expect(lines).toContain("This part is joined (ADR 0085)");
+      // A parent's own section says its split is joined.
+      const mine = familyLines({
+        n: 12,
+        family: family([part(21), part(22)]),
+        state: { join: "waits" },
+      }).join("\n");
+      expect(mine).toContain("Its split is joined (ADR 0085)");
+      // Its parts' section only when the box read them (until the join's PR is open).
+      expect(mine).not.toContain("## Parts to join");
+      const after = familyLines({
+        n: 12,
+        family: family([part(21, merged), part(22, merged)]),
+        state: { join: "ran" },
+      }).join("\n");
+      expect(after).not.toContain("## Parts to join");
+    });
+
+    it("parts it couldn't read: said, and your `go` tries again; never a silent wait", () => {
+      const unread = { ...due, family: undefined, familyUnread: true as const };
+      const p = plan(unread, ctx());
+      expect(p.do).toBe("box");
+      expect(replies(writes(p))[0]?.text).toBe(
+        "Its parts couldn't be read just now, so the join didn't start. Say `go` to try again.",
+      );
+      expect(p.state?.join).toBe("waits");
+      const go = plan({ ...unread, trigger: { kind: "comment" }, said: [said(101, "go")] }, ctx());
+      expect(replies(writes(go))[0]?.text).toContain("Say `go` to try again.");
+      // Read again, `go` joins them.
+      const read = plan({ ...due, trigger: { kind: "comment" }, said: [said(101, "go")] }, ctx());
+      expect(read.do === "think" && read.think.why).toBe("join");
+    });
+
+    it("`stop` once every part has closed holds the join until your `go`", () => {
+      const p = plan({ ...due, trigger: { kind: "comment" }, said: [said(101, "stop")] }, ctx());
+      expect(writes(p)).toContainEqual({ w: "labels", remove: ["started"] });
+      expect(replies(writes(p))[0]?.text).toBe(
+        "The join won't start by itself now: say `go` to join the parts.",
+      );
+    });
+  });
+
+  describe("a joined part, past the plain path (task #885's review)", () => {
+    const fam = family([part(21), part(22)]);
+
+    it("knows it's joined by its first line when its family couldn't be read: no PR of its own", () => {
+      const unread = { ...onPart(21, fam), family: undefined, familyUnread: true as const };
+      const start = plan(
+        {
+          ...unread,
+          trigger: { kind: "dispatch", job: "run" },
+          statusId: undefined,
+          state: newState(),
+          issue: { ...unread.issue, labels: ["sub-task"] },
+        },
+        ctx(),
+      );
+      expect(start.do === "think" && start.think.joined).toBe(true);
+      expect(start.do === "think" && start.think.notes.join(" ")).toContain(
+        "This task is a part of #12's joined split",
+      );
+      const d = afterThink(unread, full(), work, asked, { ...meta, commits: true }, ctx());
+      expect(d.writes.filter((w) => w.w === "push")).toEqual([
+        { w: "push", repo: "spotter", branch: "task/21-part-21", open: false, join: 12 },
+      ]);
+      expect(d.writes.filter((w) => w.w === "close" || w.w === "start")).toEqual([
+        { w: "close", reason: "completed", afterPush: true },
+        { w: "start", n: 12, ifAllClosed: true, afterPush: true },
+      ]);
+    });
+
+    it('a branch an earlier run kept is ready for the join, not "no commits"', () => {
+      const kept = full({ branch: "task/21-part-21" });
+      const d = afterThink(onPart(21, fam), kept, work, asked, meta, ctx());
+      expect(replies(d.writes)[0]?.text).toContain(
+        "Its branch `task/21-part-21`, as an earlier run kept it, is ready for the join on #12.",
+      );
+      expect(d.writes).toContainEqual({ w: "close", reason: "completed" });
+    });
+
+    it("answered after your yes to its list, it closes at the due run's next look, not a day on", () => {
+      const calls = [{ tool: "notion", name: "update_page", args: { id: "1" } }];
+      const st = ran({
+        phase: "needs-you",
+        pending: {
+          calls: { calls, fingerprint: "f" },
+          list: { post: 90, at: NOW },
+        },
+      });
+      const p = plan(
+        {
+          ...onPart(21, fam),
+          trigger: { kind: "comment" },
+          state: { ...full(), ...st } as TaskState,
+          said: [said(101, "yes")],
+        },
+        ctx(),
+      );
+      expect(p.do === "box" && p.state.phase).toBe("answered");
+      expect(p.do === "box" && p.state.closes).toBe(NOW);
+    });
   });
 });

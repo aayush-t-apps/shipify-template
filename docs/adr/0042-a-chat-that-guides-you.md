@@ -1,5 +1,5 @@
 ---
-status: accepted (merged #234) and built (one PR, the owner's go on 2026-10-07: "ok lets go i merged lets build cover everything"). Built as written, with three small differences found while building: a no-op `close` or `reopen` writes nothing (the doc said a setting), the logo is a JPG (Telegram takes only JPG for a bot's photo), and a picker's gateway models show their ids (`glm-5.3-flash`, "· free"), not prettier names. An independent review of each half found bugs, all fixed in the build (nothing told twice, a refused pick never runs, no busy-repeat loop; Auto goes back to the default, picks build in order, a tap out of reach is told). Proposed from (the owner's asks of 2026-10-07, after GitHub's outage left two Telegram questions with no answer and no word: "make the flows robust, we can't have this breaking"; Telegram "very robust", with model picking "as easy as the web chat"; "think simply from my angle: I don't know what's there, I just want to use a model, build something or ask a question"; "a clickable link to the task"; "pin ongoing tasks"; "list tasks and continue in the same or a new one, configure at the start or in the middle"; then "if we keep it pinned, switching can become a nightmare: can I still ask in another thread with #n or /ask?"; "no retries or band-aids: if it fails, just tell me and I'll continue"; "the agent's own retries are fine; our harness causing issues and not reporting them is the bigger deal"; effort in the picker; a sweep of every channel and flow; one logo. Merging its PR accepts the design and its build plan). Amended by its [addendum](#addendum-words-no-run-answered-start-once-more-by-themselves-2026-11-19-task-786) (task #786): words no run answered start once more by themselves, and wait for your `continue` only when that run doesn't answer either
+status: accepted (merged #234) and built (one PR, the owner's go on 2026-10-07: "ok lets go i merged lets build cover everything"). Built as written, with three small differences found while building: a no-op `close` or `reopen` writes nothing (the doc said a setting), the logo is a JPG (Telegram takes only JPG for a bot's photo), and a picker's gateway models show their ids (`glm-5.3-flash`, "· free"), not prettier names. An independent review of each half found bugs, all fixed in the build (nothing told twice, a refused pick never runs, no busy-repeat loop; Auto goes back to the default, picks build in order, a tap out of reach is told). Proposed from (the owner's asks of 2026-10-07, after GitHub's outage left two Telegram questions with no answer and no word: "make the flows robust, we can't have this breaking"; Telegram "very robust", with model picking "as easy as the web chat"; "think simply from my angle: I don't know what's there, I just want to use a model, build something or ask a question"; "a clickable link to the task"; "pin ongoing tasks"; "list tasks and continue in the same or a new one, configure at the start or in the middle"; then "if we keep it pinned, switching can become a nightmare: can I still ask in another thread with #n or /ask?"; "no retries or band-aids: if it fails, just tell me and I'll continue"; "the agent's own retries are fine; our harness causing issues and not reporting them is the bigger deal"; effort in the picker; a sweep of every channel and flow; one logo. Merging its PR accepts the design and its build plan). Amended by its [addendum](#addendum-words-no-run-answered-start-once-more-by-themselves-2026-11-19-task-786) (task #786): words no run answered start once more by themselves, and wait for your `continue` only when that run doesn't answer either; and by its [second addendum](#addendum-a-run-that-ended-early-starts-once-more-by-itself-2026-11-27-task-853) (task #853): a run that ended early starts once more by itself too, and is Stopped only when that one ends early as well
 date: 2026-10-07
 amends: 0040 (words that wait are told, never started by the watch), 0030 and 0032 (Telegram: buttons, the reply box, a smaller menu), 0025 (one `use` grammar, where a model names its agent), 0027 (the channel contract: buttons that send words)
 ---
@@ -597,4 +597,22 @@ model menu works, and an agent's own Auto beside Claude's:
   either is the task Stopped, with the one alert that asks for `continue`.
 - **Unchanged:** a run that ended early (the box restarted mid-run) is a restart: it's still
   Stopped at once and waits for `continue` (ADR 0040 §4). Our code still retries nothing else.
+
+## Addendum: a run that ended early starts once more by itself (2026-11-27, task #853)
+
+- **Why:** the owner's ask (task #853, opened from #851): a run lost to a power cut, or to a box
+  or slot restart, left its task Stopped until they said `continue`.
+- **Decided:** the watch starts a task once more whose `working` run ended before it finished, by
+  the same kind of comment as task #786's (`<!-- shipify-again -->`, no `from` line: it approves
+  nothing). The run that its event starts carries on as `continue` would (the reason `restart`).
+  Its plan writes `again` beside `working`, so the watch never starts that run again. A repeat's
+  own job runs again as it was. What the lost run left half-done outside (a journal line) is
+  reported, never done again, because no one checked it. A run that replied, whose end alone went
+  unwritten, isn't started again. Only when the run started once more ends early too, or none
+  starts in 10 minutes, is the task Stopped: the same comment says so (an edit starts no run),
+  and the one alert asks for `continue`.
+- **This replaces** the first addendum's "Unchanged" line: a run that ended early is no longer
+  Stopped at once. Our code still retries nothing else: one start once more, then your `continue`.
+- **With it, on the box (setup 23):** each slot has `OOMPolicy=continue`, so a memory kill stops
+  the one process it picks, not the whole slot and its run.
 

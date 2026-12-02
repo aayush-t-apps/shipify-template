@@ -44,6 +44,7 @@ import {
 import { accountOf } from "../lib/accounts.ts";
 import { modelLabel } from "../lib/agents.ts";
 import { cloneArgs, gitEnv, githubUrl } from "../lib/clones.ts";
+import { logLine, seconds } from "../lib/exec.ts";
 import { gh, ghRun, previewLabel, withToken } from "../lib/github.ts";
 import { madeWith, taskLine } from "../lib/links.ts";
 import type { RecordComment, RecordWrite } from "../lib/plugins/record.ts";
@@ -86,8 +87,11 @@ export interface ApplyEnv {
   out?: string;
   /** Write tokens minted after think: the project's, and shipify's for files. */
   tokens: { repo?: string; files?: string };
-  /** Tell the door of a new reply (POST /door/replied with the run's OIDC token). */
-  tellDoor?: (task: number, comment: number, files: string[]) => Promise<void>;
+  /**
+   * Tell the door of a new reply (POST /door/replied with the run's OIDC token): whether it took it,
+   * or nothing when there's no door to tell.
+   */
+  tellDoor?: (task: number, comment: number, files: string[]) => Promise<boolean | undefined>;
   /**
    * The task's comments as a stay's turn read them a moment ago (ADR 0057): no one but this run
    * replies on the task, so they hold every reply written, and apply reads them no more.
@@ -114,6 +118,7 @@ export async function apply(
   writes: Write[],
   env: ApplyEnv,
 ): Promise<Applied> {
+  const began = Date.now();
   // One read of what's new since the task step's read (ADR 0051 B2): its saved record keeps every
   // reply key it saw, and plan saved the status comment's id, so the issue needs no second read.
   // A task read that wasn't this run's own (a failure path with no task step) reads them all.
@@ -145,12 +150,20 @@ export async function apply(
    * status GitHub refuses never keeps a written reply from your chat; one it wasn't told of gets the
    * watch's notice.
    */
-  const tellDoor = async (id: number, made: string[], n = s.n) =>
-    env.tellDoor?.(n, id, made).catch((e) => {
+  const tellDoor = async (id: number, made: string[], n = s.n) => {
+    const at = Date.now();
+    const took = await env.tellDoor?.(n, id, made).catch((e) => {
       process.stderr.write(
         `${JSON.stringify({ level: "warn", event: "door.out.failed", task: n, comment: id, what: maskSecrets(errorLine(e)) })}\n`,
       );
+      return false;
     });
+    // When your chat heard of it (ADR 0081): from apply's start, and the tell's own time.
+    if (typeof took === "boolean")
+      logLine(
+        `the door ${took ? "told" : "not told"} of #${n}'s reply ${seconds(at - began)} into apply, in ${seconds(Date.now() - at)}`,
+      );
+  };
   /** A write GitHub (or anything) refused, as its problem; in the run's log too, so its cause shows
    * on GitHub's run page, not only in a reply. */
   const failed = (write: string, e: unknown) => {
@@ -242,6 +255,9 @@ export async function apply(
   const taken = new Set<string>();
 
   for (const w of writes) {
+    // A joined part's close and close step (ADR 0085) wait for its branch: a push refused in this
+    // run leaves it open, its reply saying why, and starts no join.
+    if (pushFailed && "afterPush" in w && w.afterPush) continue;
     // A reply's words, once it's about to be written: kept for the next reply if GitHub refuses it.
     let unsaid = "";
     try {
@@ -402,7 +418,7 @@ export async function apply(
                   queue().dispatch("task.yml", { issue: String(n), job: "run" }).ok
                 );
               });
-              outcomes.push(openedText(w.parts, made, started));
+              outcomes.push(openedText(w.parts, made, started, w.join));
             },
           );
           break;
@@ -461,7 +477,11 @@ export async function apply(
           break;
         case "start":
           // A part's run (ADR 0066): your `go` on its parent, or the part it waited for merged; or
-          // a task that carries on (ADR 0080), its stay let go first, so it leaves at once.
+          // a task that carries on (ADR 0080), its stay let go first, so it leaves at once. A joined
+          // split's parent (ADR 0085) only once a read now finds every part closed: after this
+          // part's close, so the last of parts that close at once starts it. A read that fails
+          // starts it anyway: its own read decides.
+          if (w.ifAllClosed && !allClosed(w.n)) break;
           await journal(`start:${w.n}:${s.run.id}`, `starting #${w.n}`, () => {
             if (w.unstay)
               try {
@@ -568,11 +588,14 @@ export async function apply(
                 outcomes.push(
                   `GitHub has no draft PRs in ${repoFor(w.repo, s.repos)} (a private repo on GitHub's free plan has none), so it's a plain PR: don't merge it before \`continue\` has brought it up to date.`,
                 );
-              // Kept, not opened: the next run starts from these commits (think's clone).
+              // Kept, not opened: the next run starts from these commits (think's clone), or a joined
+              // part's branch waits for the join (ADR 0085).
               if (w.open === false) {
                 if (pushed.sha && !w.quiet)
                   outcomes.push(
-                    `Its commits are kept on \`${w.branch}\`, so \`continue\` carries on from them.`,
+                    w.join
+                      ? `Its branch \`${w.branch}\` is ready for the join on #${w.join}.`
+                      : `Its commits are kept on \`${w.branch}\`, so \`continue\` carries on from them.`,
                   );
                 return;
               }
@@ -746,6 +769,20 @@ export async function apply(
   // The status last, after everything else has settled (ADR 0051 B3).
   await status.save(st.phase, { summary: summaryOf(writes) });
   return { replies, problems, told };
+}
+
+/**
+ * Every part of task `n`'s split closed, as a read now finds them (ADR 0085), tasks first aside.
+ * A read that fails says yes: the task's own run reads them again, and decides.
+ */
+function allClosed(n: number): boolean {
+  try {
+    const fam = rec().family(n);
+    const parts = (fam?.parent.number === n ? fam.parts : fam?.own) ?? [];
+    return parts.filter((p) => !p.labels.includes(FIRST_LABEL)).every((p) => p.state === "closed");
+  } catch {
+    return true;
+  }
 }
 
 /** A deploy for the watch's due runs to follow: the `deploying` label, and the task's state. */

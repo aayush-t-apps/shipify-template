@@ -24,7 +24,8 @@ import { keepRecipes, taskDue } from "../cli/commands/task/due.ts";
 import { ensureLabels, forgetLabels, LABELS_KEPT_MS } from "../cli/commands/task/issue.ts";
 import { startLeftovers } from "../cli/commands/task/leftovers.ts";
 import { QUIET_CLOSED, sweep } from "../cli/commands/task/sweep.ts";
-import { fromLine, readReply } from "../cli/contracts/index.ts";
+import { watchAlert } from "../cli/commands/watch.ts";
+import { fromLine, readReply, replyLine } from "../cli/contracts/index.ts";
 import { readTaskSeen } from "../cli/contracts/watch.ts";
 import { apply } from "../cli/kernel/apply.ts";
 import { tellDoor } from "../cli/kernel/door.ts";
@@ -520,6 +521,8 @@ describe("apply when GitHub refuses a write", () => {
     Object.assign(process.env, { EVENT: "issues", ACTION: "opened", GITHUB_RUN_ID: "41" });
     writeFileSync(outputs, "");
     await runPlan(12);
+    // A think's marks go on as its step starts (ADR 0081), and saves the status comment's id.
+    await runThinkStep(12);
     expect(labels()).toContain("working");
     const { s, p } = JSON.parse(
       readFileSync(join(workspace(), ".tasks", "12", "plan.json"), "utf8"),
@@ -569,6 +572,52 @@ describe("apply when GitHub refuses a write", () => {
     expect(seen).toHaveLength(1);
     expect(seen[0]).not.toContain("later");
     expect(labels()).toContain("later");
+  });
+
+  it("says when it told the door of each reply, from apply's start, and how long the tell took (ADR 0081)", async () => {
+    Object.assign(process.env, { EVENT: "issues", ACTION: "opened", GITHUB_RUN_ID: "44" });
+    writeFileSync(outputs, "");
+    await runPlan(12);
+    const { s, p } = JSON.parse(
+      readFileSync(join(workspace(), ".tasks", "12", "plan.json"), "utf8"),
+    );
+    const said: string[] = [];
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((c) => {
+      said.push(String(c));
+      return true;
+    });
+    const answer = (text: string) => [
+      { w: "reply" as const, kind: "answer" as const, state: "Done", text, step: "think-new" },
+    ];
+    try {
+      // The door took it, then one it refused: each a line of names and numbers alone.
+      await apply(s, p.state, answer("About 12 GB free."), {
+        defaults: [],
+        tokens: {},
+        tellDoor: async () => true,
+      });
+      await apply(s, p.state, answer("About 11 GB free."), {
+        defaults: [],
+        tokens: {},
+        tellDoor: async () => false,
+      });
+      // No door to tell (off a box): no line.
+      await apply(s, p.state, answer("About 10 GB free."), {
+        defaults: [],
+        tokens: {},
+        tellDoor: async () => undefined,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const lines = said.filter((l) => l.includes("the door"));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(
+      /^ {2}· the door told of #12's reply \d+(\.\d)? s into apply, in \d+(\.\d)? s\n$/,
+    );
+    expect(lines[1]).toMatch(
+      /^ {2}· the door not told of #12's reply \d+(\.\d)? s into apply, in \d+(\.\d)? s\n$/,
+    );
   });
 
   it("a reply from a run that read outside content posts no image, in any field (ADR 0044)", async () => {
@@ -758,7 +807,7 @@ describe("apply when GitHub refuses a write", () => {
     s.issue.from = { v: 1, person: "Ana", channel: "web", chat: GUEST, id: "1", guest: GUEST };
     const out = mkdtempSync(join(tmpdir(), "out-"));
     writeFileSync(join(out, "trip.html"), "<!doctype html><title>Goa</title>");
-    const env = { defaults: [], tokens: {}, out, tellDoor: async () => {} };
+    const env = { defaults: [], tokens: {}, out, tellDoor: async () => undefined };
     const writes = (fingerprint: string): Parameters<typeof apply>[2] => [
       {
         w: "calls",
@@ -1520,6 +1569,82 @@ describe("a run end to end", () => {
     expect(seen?.cursor).toMatchObject({ id: 0 });
   });
 
+  it("marks a think as its step starts, not in plan, and times its start-up part by part (ADR 0081)", async () => {
+    process.env.FAKE_RESULT = JSON.stringify({ v: 2, state: "done", text: "About 12 GB free." });
+    const summary = join(mkdtempSync(join(tmpdir(), "summary-")), "summary.md");
+    Object.assign(process.env, {
+      EVENT: "issues",
+      ACTION: "opened",
+      GITHUB_RUN_ID: "79",
+      GITHUB_STEP_SUMMARY: summary,
+    });
+    writeFileSync(outputs, "");
+    const reacted = () => read().calls.filter((c) => c.includes("issues/12/reactions")).length;
+    const labels = () => read().issue.labels.map((l) => l.name);
+    await runTask(12);
+    await runPlan(12);
+    // Plan decided a think and wrote nothing on the task: its marks are think's.
+    expect(out("do")).toBe("think");
+    expect(reacted()).toBe(0);
+    expect(labels()).not.toContain("working");
+    const said: string[] = [];
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((c) => {
+      said.push(String(c));
+      return true;
+    });
+    try {
+      await runThinkStep(12);
+    } finally {
+      spy.mockRestore();
+    }
+    // Think put them on, and they were done before its step ended.
+    expect(reacted()).toBe(1);
+    expect(labels()).toContain("working");
+    expect(status().phase).toBe("working");
+    // Its start-up in one line, in the log and the summary: each part in seconds, with the gh calls
+    // that ended in it by their names. Nothing else: no key, no words of the task.
+    const line = said.find((l) => l.includes("think's start-up:")) ?? "";
+    const plain = line.replace(/ \((?:[a-z ]+ \d+(?:\.\d)? s(?:, )?)+\)/g, "");
+    expect(plain.replace(/\d+(\.\d)? s/g, "N")).toMatch(
+      /^ {2}· think's start-up: files N · folder N · clone N · setup N · reads N · look server N · settings N · (agent's start|the agent, with no line) N\n$/,
+    );
+    expect(readFileSync(summary, "utf8")).toContain(line.slice(4).trim());
+  });
+
+  it("a think whose marks GitHub refuses still answers; one that fails waits for its marks first (ADR 0081)", async () => {
+    process.env.FAKE_RESULT = JSON.stringify({ v: 2, state: "done", text: "About 12 GB free." });
+    Object.assign(process.env, { EVENT: "issues", ACTION: "opened", GITHUB_RUN_ID: "80" });
+    writeFileSync(outputs, "");
+    await runTask(12);
+    await runPlan(12);
+    // GitHub answers 500 to the status comment: a warning, and the agent's answer still counts.
+    set((f) => Object.assign(f, { commentsLeft: 0 }));
+    const said: string[] = [];
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((c) => {
+      said.push(String(c));
+      return true;
+    });
+    try {
+      expect((await runThinkStep(12)).status).toBe("succeeded");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(said.join("")).toContain("::warning::the task's marks (👀, working) weren't written");
+    // A think that fails (an agent with no command): its marks are on before the step fails, so
+    // the failure step's reply is never followed by a late `working`.
+    set((f) => Object.assign(f, { commentsLeft: undefined }));
+    const file = process.env.SHIPIFY_EXECUTORS_FILE as string;
+    const executors = JSON.parse(readFileSync(file, "utf8"));
+    executors.claude.task = [];
+    writeFileSync(file, JSON.stringify(executors));
+    Object.assign(process.env, { GITHUB_RUN_ID: "81" });
+    await runTask(12);
+    await runPlan(12);
+    await expect(runThinkStep(12)).rejects.toThrow();
+    expect(status().phase).toBe("working");
+    expect(read().issue.labels.map((l) => l.name)).toContain("working");
+  });
+
   it("a box looks at the state labels once a day, not in each step that saves a status", () => {
     const keep = mkdtempSync(join(tmpdir(), "box-cache-"));
     const looks = () => read().calls.filter((c) => c.includes("repos/o/shipify/labels?")).length;
@@ -1549,8 +1674,9 @@ describe("a run end to end", () => {
     // call, where a review sees it.
     // The task step reads the issue, its comments and the status comment's writers in one GraphQL
     // call (ADR 0069), where it took three.
-    // Think's own: the notebook, and your words since plan's read.
-    const budget = { task: 1, plan: 8, think: 2, decide: 1, apply: 5 };
+    // Think's own: the notebook, and your words since plan's read; and a think's marks, which were
+    // plan's (ADR 0081): the status comment, 👀, the labels.
+    const budget = { task: 1, plan: 5, think: 5, decide: 1, apply: 5 };
     const used: Record<string, { calls: number; issueReads: number }> = {};
     const issueRead =
       /^api (-[A-Za-z-]+ \S+ )*repos\/o\/shipify\/issues\/12(\/comments\?per_page=100)?$|issueOrPullRequest\(number: \$n\)/;
@@ -1844,6 +1970,143 @@ describe("a run end to end", () => {
     say("go");
     await job("issue_comment", "created");
     expect(replies().at(-1)?.c.body).toContain("#201 waits for #200.");
+  });
+
+  describe("a joined split (ADR 0085)", () => {
+    type Other = { issue: Record<string, unknown>; comments: Fake["comments"] };
+    const asks = [
+      { title: "the disk", brief: "Answer only: how much disk is free?" },
+      { title: "the swap", brief: "Answer only: how much swap is used?" },
+    ];
+    /** A run's reply on a part, its run's details folded under it as apply writes them. */
+    const answered = (f: Fake, n: string, words: string) => {
+      const o = f.others[n] as Other;
+      Object.assign(o.issue, { state: "closed", state_reason: "completed" });
+      const line = replyLine({
+        v: 1,
+        kind: "answer",
+        state: "Done",
+        title: "x",
+        links: [],
+        to: [],
+        key: `k${n}`,
+      });
+      o.comments.push({
+        id: f.nextId++,
+        body: `${line}\n\n${words}\n\n<details><summary>Run details</summary>\n\nrun-of-${n}\n\n</details>`,
+        user: { login: "github-actions[bot]" },
+        created_at: new Date().toISOString(),
+      });
+    };
+
+    it("one Yes starts every part, and the last close starts one join with what each gave", async () => {
+      process.env.FAKE_RESULT = JSON.stringify({
+        v: 2,
+        state: "needs-you",
+        text: "Two looks at once.",
+        split: asks,
+        join: true,
+      });
+      await job("issues", "opened");
+      const list = replies().at(-1);
+      expect(list?.c.body).toContain(
+        "3. Joined: the parts run at the same time, then one PR (or one answer) from all of them.",
+      );
+      say(`yes ${list?.line?.list}`);
+      await job("issue_comment", "created");
+      expect(replies().at(-1)?.c.body).toContain(
+        "Opened #200 and #201 as sub-tasks of this task, and started #200 and #201. When the last one closes, a join run here makes one PR or one answer from them.",
+      );
+      const others = () => Object.values(read().others) as Other[];
+      expect(others().map((o) => o.issue.body)).toEqual(
+        asks.map((a) => `Part of #12, joined\n\n${a.brief}`),
+      );
+      expect(read().calls.filter((c) => c.startsWith("workflow run"))).toEqual([
+        "workflow run task.yml -R o/shipify -f issue=200 -f job=run",
+        "workflow run task.yml -R o/shipify -f issue=201 -f job=run",
+      ]);
+      expect(status().join).toBe("waits");
+      // Both parts answered and closed: the last close's start runs the join here.
+      set((f) => {
+        Object.assign(f.issue, { sub_issues_summary: { total: 2, completed: 2 } });
+        answered(f, "200", "12 GB free.");
+        answered(f, "201", "No swap is used.");
+      });
+      process.env.FAKE_RESULT = JSON.stringify({
+        v: 2,
+        state: "done",
+        text: "12 GB free, and no swap is used.",
+      });
+      const joined = await job("workflow_dispatch");
+      expect(joined.do).toBe("think");
+      const prompt = readFileSync(
+        join(workspace(), ".tasks", "12", "agent", "out", "prompt.md"),
+        "utf8",
+      );
+      expect(prompt).toContain("## Parts to join");
+      expect(prompt).toContain("> Answer only: how much disk is free?");
+      expect(prompt).toContain("> 12 GB free.");
+      expect(prompt).toContain("> No swap is used.");
+      expect(prompt).not.toContain("run-of-200");
+      expect(status().join).toBe("ran");
+      expect(replies().at(-1)?.c.body).toContain("12 GB free, and no swap is used.");
+      // A second close's start finds it started: no agent.
+      expect((await job("workflow_dispatch")).do).toBe("nothing");
+    });
+
+    /** This task (#12) as a joined part of #5, with #13 its sibling. */
+    const asPart = (sibling: "open" | "closed") =>
+      set((f) => {
+        Object.assign(f.issue, {
+          title: "the disk",
+          body: "Part of #5, joined\n\nAnswer only: how much disk is free?",
+          labels: [{ name: "sub-task" }],
+          user: { login: "github-actions[bot]" },
+          parent: 5,
+        });
+        const issue = (n: number, over: Record<string, unknown>) => ({
+          number: n,
+          state: "open",
+          user: { login: "github-actions[bot]" },
+          ...over,
+        });
+        f.others["5"] = {
+          issue: issue(5, {
+            title: "two looks",
+            body: "Both.",
+            labels: [{ name: "started" }],
+            user: { login: "owner" },
+          }),
+          comments: [],
+        };
+        f.others["13"] = {
+          issue: issue(13, {
+            title: "the swap",
+            body: "Part of #5, joined\n\nAnswer only.",
+            labels: [{ name: "sub-task" }],
+            parent: 5,
+            ...(sibling === "closed" ? { state: "closed", state_reason: "completed" } : {}),
+          }),
+          comments: [],
+        };
+      });
+
+    it("a part closes with its answer, and starts its parent only once every part has closed", async () => {
+      asPart("open");
+      process.env.FAKE_RESULT = JSON.stringify({ v: 2, state: "done", text: "12 GB free." });
+      expect((await job("workflow_dispatch")).do).toBe("think");
+      expect(read().issue.state).toBe("closed");
+      expect(replies().at(-1)?.c.body).toContain("its answer goes to the join on #5");
+      expect(read().calls.some((c) => c.includes("-f issue=5"))).toBe(false);
+    });
+
+    it("the last part's close starts the join on its parent", async () => {
+      asPart("closed");
+      process.env.FAKE_RESULT = JSON.stringify({ v: 2, state: "done", text: "12 GB free." });
+      await job("workflow_dispatch");
+      expect(read().issue.state).toBe("closed");
+      expect(read().calls).toContain("workflow run task.yml -R o/shipify -f issue=5 -f job=run");
+    });
   });
 
   it("a task first, #767's flow: listed once, your words keep it, one Yes, and its merge carries the task on (ADR 0075, 0080)", async () => {
@@ -3541,6 +3804,52 @@ describe("what closed tasks leave: the status task's github job (task #779)", ()
     expect(f.status.body).toContain("Closed tasks' PRs and branches: closed 1 PR (shipify#760)");
     // Nothing on the status task's own thread: it's no task's run.
     expect(replies()).toEqual([]);
+  });
+});
+
+describe("the watch's alert and the backup switch: one message each way (ADR 0084)", () => {
+  const findings = (state: "offline" | "online", backup: "on" | "off") =>
+    JSON.stringify({ v: 1, boxes: { pi: state }, apps: {}, channels: {}, notes: [], backup });
+  const withStatus = (offline?: string, noDispatch?: boolean) =>
+    set((f) => {
+      const record = { v: 2, watch: {}, boxes: { pi: offline ? { offline } : {} }, alerted: [] };
+      Object.assign(f, {
+        status: {
+          number: 900,
+          title: "Shipify status",
+          body: `<!-- shipify-status ${JSON.stringify(record)} -->`,
+          labels: [{ name: "shipify-status" }],
+          comments: [],
+        },
+        ...(noDispatch ? { noDispatch: true } : {}),
+      });
+    });
+  const status = () => (read() as Fake & { status: { body: string; comments: string[] } }).status;
+
+  it("leaves the box's line to the switch's own message once its job starts, and keeps it when the job can't start", async () => {
+    // Every box offline: the switch's job starts, and says it; the alert says nothing of pi.
+    withStatus();
+    expect((await watchAlert(findings("offline", "on"))).summary).toContain(
+      "the backup switch (the status task's github job)",
+    );
+    expect(read().calls).toContain("workflow run task.yml -R o/shipify -f issue=900 -f job=github");
+    expect(status().comments.join("\n")).not.toContain("**pi** is offline");
+    // Still in its record and Recent.
+    expect(status().body).toContain("pi went offline");
+    // Back: the same, the other way.
+    withStatus("2026-11-28T13:10:00Z");
+    await watchAlert(findings("online", "off"));
+    expect(status().comments.join("\n")).not.toContain("**pi** is back online");
+    expect(status().body).toContain("pi is back online");
+    // The job doesn't start: the alert says it itself.
+    withStatus(undefined, true);
+    expect((await watchAlert(findings("offline", "on"))).summary).not.toContain("github job");
+    expect(status().comments.join("\n")).toContain(
+      "**pi** is offline. GitHub's machines take tasks while no box is online (the backup).",
+    );
+    withStatus("2026-11-28T13:10:00Z", true);
+    await watchAlert(findings("online", "off"));
+    expect(status().comments.join("\n")).toContain("**pi** is back online.");
   });
 });
 

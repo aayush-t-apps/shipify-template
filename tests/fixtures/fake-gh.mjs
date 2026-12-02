@@ -629,6 +629,32 @@ if (args[1] === "graphql") {
         },
       },
     });
+  } else if (query.includes("comments(last:")) {
+    // A joined split's parts as its join reads them (ADR 0085): each body, its last comments.
+    const i = all.find((x) => x.number === Number(vars.n));
+    const last = Number(/comments\(last: (\d+)\)/.exec(query)?.[1] ?? 5);
+    const kids = i ? all.filter((k) => k.parent === i.number) : [];
+    out({
+      data: {
+        repository: {
+          issue: i
+            ? {
+                subIssues: {
+                  nodes: kids.map((k) => ({
+                    number: k.number,
+                    body: k.body,
+                    comments: {
+                      nodes: (state.others[String(k.number)]?.comments ?? [])
+                        .slice(-last)
+                        .map((c) => ({ body: c.body, author: actor(c.user?.login) })),
+                    },
+                  })),
+                },
+              }
+            : null,
+        },
+      },
+    });
   } else if (query.includes("parent {")) {
     // A task's family (ADR 0066): its parent's when it has one, else its own parts.
     const gstate = (i) => (i.state === "closed" ? "CLOSED" : "OPEN");
